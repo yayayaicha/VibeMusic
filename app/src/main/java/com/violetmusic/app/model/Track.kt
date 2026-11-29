@@ -25,7 +25,8 @@ data class LyricLine(
     val timeMs: Long,
     val text: String,
     val words: List<LyricWord> = emptyList(),
-    val endMs: Long = -1L
+    val endMs: Long = -1L,
+    val speakerSide: Int = 0 // 0 = первый исполнитель (слева), 1 = второй исполнитель (справа)
 )
 
 data class LyricsLoadResult(

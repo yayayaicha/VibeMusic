@@ -18,7 +18,7 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 class LyricsRepository(context: Context) {
-    private val prefs = context.getSharedPreferences("violet_lyrics_cache_v5", Context.MODE_PRIVATE)
+    private val prefs = context.getSharedPreferences("violet_lyrics_cache_v6", Context.MODE_PRIVATE)
     private val syncPrefs = context.getSharedPreferences("violet_lyrics_sync_v2", Context.MODE_PRIVATE)
     private val client = OkHttpClient.Builder()
         .connectTimeout(6, TimeUnit.SECONDS)
@@ -61,6 +61,14 @@ class LyricsRepository(context: Context) {
     private val creditLineRegex = Regex(
         """(?i)^(?:作词|作曲|编曲|混音|母带|制作人|lyrics\s*by|written\s*by|composed\s*by|produced\s*by|arranged\s*by)\s*[:：]"""
     )
+    private val voiceTagPrefixRegex = Regex(
+        """(?i)^(?:\[(v\d+|p\d+)\]|<(v\d+|p\d+)>|\((v\d+|p\d+)\)|(v\d+|p\d+)\s*[:：\-])\s*(.+)$"""
+    )
+    private val geniusSectionHeaderRegex = Regex(
+        """(?i)^\[(купле?т|припев|предприпев|бридж|интро|аутро|постприпев|переход|партия|вступление|концовка|сэмпл|интерлюдия|verse|chorus|pre-?chorus|post-?chorus|bridge|intro|outro|hook|refrain|part|interlude|skit|solo|sampled)[^:\]]*(?:[:—–-]\s*([^\]]+))?\]$"""
+    )
+    private val bareBracketSectionRegex = Regex("""^\[[^\]]{2,64}\]$""")
+    private val multiArtistInlineRegex = Regex("""(?i)\b(?:feat\.?|ft\.?|vs\.?|with|при\s+уч\.?)\b|[&×+,/]""")
 
     data class ParsedTrackQuery(
         val cleanArtist: String,
@@ -139,7 +147,7 @@ class LyricsRepository(context: Context) {
 
         val combinedArtistsRaw = (listOf(rawArtistClean) + extractedFeats).joinToString(", ")
         val allArtists = combinedArtistsRaw
-            .split(Regex("""\s*(?:,|&|;|/|\+|feat\.?|ft\.?|при\s+уч\.?|\s+x\s+)\s*""", RegexOption.IGNORE_CASE))
+            .split(Regex("""\s*(?:,|&|;|/|\+|×|feat\.?|ft\.?|при\s+уч\.?|\s+x\s+)\s*""", RegexOption.IGNORE_CASE))
             .map { it.trim() }
             .filter { it.length >= 2 && !junkUploaderRegex.containsMatchIn(it) }
             .distinct()
@@ -271,8 +279,14 @@ class LyricsRepository(context: Context) {
                             }
                         }
                         if (fastHit != null) {
-                            saveCachedResult(cacheKey, fastHit)
-                            return@withContext fastHit
+                            val isDuetFast = parsedQuery.allArtists.size >= 2 ||
+                                multiArtistInlineRegex.containsMatchIn(title) ||
+                                multiArtistInlineRegex.containsMatchIn(artist)
+                            val finalFast = if (isDuetFast && fastHit.lines.none { it.speakerSide == 1 }) {
+                                enrichDuetSidesFromGenius(fastHit.lines, parsedQuery, null)?.let { fastHit.copy(lines = it) } ?: fastHit
+                            } else fastHit
+                            saveCachedResult(cacheKey, finalFast)
+                            return@withContext finalFast
                         }
                     } catch (_: Throwable) {
                     }
@@ -490,7 +504,7 @@ class LyricsRepository(context: Context) {
             }
 
             val fallbackDur = canonicalMeta?.durationMs ?: 0L
-            val chosen = bestResult ?: LyricsLoadResult(
+            var chosen = bestResult ?: LyricsLoadResult(
                 lines = bestPlainLines ?: emptyList(),
                 detectedSpeed = if (bestPlainLines != null && fallbackDur > 15000L && durationMs > 15000L) {
                     estimateSpeedForDuration(durationMs, fallbackDur, parsedQuery.tempoMode, parsedQuery.explicitSpeed)
@@ -501,6 +515,18 @@ class LyricsRepository(context: Context) {
                 tempoMode = parsedQuery.tempoMode,
                 explicitSpeed = parsedQuery.explicitSpeed
             )
+            // Для дуэтов / фитов с синхронизированным текстом пробуем разметить партии первого (слева) и второго (справа) по Genius
+            val isSyncedChoice = chosen.lines.firstOrNull()?.timeMs?.let { it >= 0L } == true
+            val isDuetTrack = parsedQuery.allArtists.size >= 2 ||
+                multiArtistInlineRegex.containsMatchIn(title) ||
+                multiArtistInlineRegex.containsMatchIn(artist) ||
+                (canonicalMeta != null && multiArtistInlineRegex.containsMatchIn(canonicalMeta.artist))
+            if (isSyncedChoice && isDuetTrack && chosen.lines.none { it.speakerSide == 1 }) {
+                val attributed = enrichDuetSidesFromGenius(chosen.lines, parsedQuery, canonicalMeta)
+                if (attributed != null) {
+                    chosen = chosen.copy(lines = attributed)
+                }
+            }
             if (chosen.lines.isNotEmpty()) saveCachedResult(cacheKey, chosen)
             chosen
         }
@@ -661,7 +687,7 @@ class LyricsRepository(context: Context) {
         }
     }
 
-    private suspend fun fetchFromGenius(parsedQuery: ParsedTrackQuery, canonical: CanonicalMeta?): List<LyricLine>? = withTimeoutOrNull(3600L) {
+    private suspend fun fetchGeniusRawLines(parsedQuery: ParsedTrackQuery, canonical: CanonicalMeta?): List<String>? = withTimeoutOrNull(3200L) {
         try {
             val ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
             val qArt = canonical?.artist ?: parsedQuery.cleanArtist
@@ -727,15 +753,21 @@ class LyricsRepository(context: Context) {
                 resp.body?.string() ?: return@withTimeoutOrNull null
             }
             val chunks = extractBalancedGeniusContainers(html)
-            val lines = chunks.joinToString("\n")
+            chunks.joinToString("\n")
                 .lines()
                 .map { it.trim() }
                 .filter { it.isNotBlank() && !it.startsWith("See ") && !it.contains("Embed", ignoreCase = true) && !it.contains("Contributors", ignoreCase = true) }
-                .map { LyricLine(-1L, it) }
-            lines.takeIf { it.size >= 3 }
+                .takeIf { it.size >= 3 }
         } catch (_: Throwable) {
             null
         }
+    }
+
+    private suspend fun fetchFromGenius(parsedQuery: ParsedTrackQuery, canonical: CanonicalMeta?): List<LyricLine>? {
+        val rawLines = fetchGeniusRawLines(parsedQuery, canonical) ?: return null
+        val attributed = parsePlainLinesWithSpeakers(rawLines, parsedQuery.allArtists)
+        return attributed.map { (txt, side) -> LyricLine(-1L, txt, speakerSide = side) }
+            .takeIf { it.size >= 3 }
     }
 
     private fun extractBalancedGeniusContainers(html: String): List<String> {
@@ -792,6 +824,175 @@ class LyricsRepository(context: Context) {
         }
     }
 
+    private fun extractVoicePrefix(rawLine: String): Pair<String?, String> {
+        val m = voiceTagPrefixRegex.find(rawLine) ?: return null to rawLine
+        val tag = (1..4).firstNotNullOfOrNull { idx -> m.groupValues[idx].takeIf { it.isNotEmpty() } }?.lowercase()
+        val rest = m.groupValues[5].trim()
+        return tag to rest.ifBlank { rawLine }
+    }
+
+    private fun assignSpeakerSides(speakers: List<String?>): List<Int> {
+        val validUnique = speakers.filterNotNull().map { normalizeMatch(it) }.filter { it.isNotBlank() }.distinct()
+        if (validUnique.size < 2) return List(speakers.size) { 0 }
+
+        val soloMap = mutableMapOf<String, Int>()
+        var prevSide = 0
+        var lastAssignedSpeaker: String? = null
+        return speakers.map { rawSpeaker ->
+            if (rawSpeaker.isNullOrBlank()) {
+                prevSide = 0
+                0
+            } else {
+                val isGroupChorus = rawSpeaker.contains('&') || rawSpeaker.contains('+') ||
+                    rawSpeaker.contains(',') || rawSpeaker.contains('/') ||
+                    rawSpeaker.equals("all", ignoreCase = true) ||
+                    rawSpeaker.equals("both", ignoreCase = true) ||
+                    rawSpeaker.equals("все", ignoreCase = true) ||
+                    rawSpeaker.equals("хор", ignoreCase = true)
+                if (isGroupChorus) {
+                    prevSide = 0
+                    0
+                } else {
+                    val norm = normalizeMatch(rawSpeaker)
+                    val side = when {
+                        soloMap.containsKey(norm) -> soloMap[norm]!!
+                        soloMap.isEmpty() -> 0.also { soloMap[norm] = it }
+                        soloMap.size == 1 -> 1.also { soloMap[norm] = it }
+                        lastAssignedSpeaker != null && lastAssignedSpeaker != norm -> (1 - prevSide).also { soloMap[norm] = it }
+                        else -> 0.also { soloMap[norm] = it }
+                    }
+                    prevSide = side
+                    lastAssignedSpeaker = norm
+                    side
+                }
+            }
+        }
+    }
+
+    private fun parsePlainLinesWithSpeakers(
+        rawLines: List<String>,
+        knownArtists: List<String> = emptyList()
+    ): List<Pair<String, Int>> {
+        val sectionMemory = mutableMapOf<String, String>()
+        var currentSpeaker: String? = null
+        val collected = mutableListOf<Pair<String, String?>>()
+        val inlinePrefixRegex = Regex("""^([A-Za-zА-Яа-яЁё0-9._\-\s]{2,26}):\s+(.{3,})$""")
+
+        // Detect repeated inline Speaker: prefixes across the lyrics (or matches against track artists)
+        val inlineCounts = mutableMapOf<String, Int>()
+        rawLines.forEach { line ->
+            val m = inlinePrefixRegex.find(line.trim())
+            if (m != null) {
+                val cand = normalizeMatch(m.groupValues[1])
+                if (cand.length >= 2) inlineCounts[cand] = (inlineCounts[cand] ?: 0) + 1
+            }
+        }
+        val normArtists = knownArtists.map { normalizeMatch(it) }.filter { it.length >= 2 }
+
+        for (raw in rawLines) {
+            val trimmed = raw.trim()
+            if (trimmed.isBlank()) continue
+            val secMatch = geniusSectionHeaderRegex.find(trimmed)
+            if (secMatch != null) {
+                val secBase = secMatch.groupValues[1].lowercase().replace(Regex("""\s*\d+$"""), "")
+                val explicitSpeaker = secMatch.groupValues[2].trim()
+                if (explicitSpeaker.isNotBlank()) {
+                    currentSpeaker = explicitSpeaker
+                    sectionMemory[secBase] = explicitSpeaker
+                } else if (sectionMemory.containsKey(secBase)) {
+                    currentSpeaker = sectionMemory[secBase]
+                }
+                continue
+            }
+            if (bareBracketSectionRegex.matches(trimmed)) continue
+
+            val (vTag, afterVoice) = extractVoicePrefix(trimmed)
+            if (vTag != null) {
+                collected.add(afterVoice to vTag)
+                continue
+            }
+
+            val inlineM = inlinePrefixRegex.find(trimmed)
+            if (inlineM != null) {
+                val prefixRaw = inlineM.groupValues[1].trim()
+                val prefixNorm = normalizeMatch(prefixRaw)
+                val isKnown = normArtists.any { it == prefixNorm || prefixNorm.contains(it) || it.contains(prefixNorm) }
+                val repeats = (inlineCounts[prefixNorm] ?: 0) >= 2 && inlineCounts.size >= 2
+                if (isKnown || repeats) {
+                    collected.add(inlineM.groupValues[2].trim() to prefixRaw)
+                    continue
+                }
+            }
+            collected.add(trimmed to currentSpeaker)
+        }
+
+        val sides = assignSpeakerSides(collected.map { it.second })
+        return collected.mapIndexed { idx, (txt, _) -> txt to sides[idx] }
+    }
+
+    private suspend fun enrichDuetSidesFromGenius(
+        lines: List<LyricLine>,
+        parsedQuery: ParsedTrackQuery,
+        canonical: CanonicalMeta?
+    ): List<LyricLine>? {
+        val rawGenius = fetchGeniusRawLines(parsedQuery, canonical) ?: return null
+        val genAttributed = parsePlainLinesWithSpeakers(rawGenius, parsedQuery.allArtists)
+        if (genAttributed.none { it.second == 1 }) return null
+
+        val genEntries = genAttributed.mapNotNull { (txt, side) ->
+            val norm = normalizeMatch(txt)
+            if (norm.length < 3) null else Triple(norm, tokenizeMatch(txt), side)
+        }
+        if (genEntries.isEmpty()) return null
+
+        var cursor = 0
+        val assigned = lines.map { line ->
+            val lNorm = normalizeMatch(line.text)
+            if (lNorm.length < 3) return@map line.speakerSide
+            val lTok = tokenizeMatch(line.text)
+
+            fun findBest(from: Int, to: Int): Pair<Int, Int>? {
+                var bestIdx = -1
+                var bestSc = 0
+                for (gi in from until to.coerceAtMost(genEntries.size)) {
+                    val (gNorm, gTok, _) = genEntries[gi]
+                    val sc = when {
+                        lNorm == gNorm -> 100
+                        lNorm.length >= 7 && gNorm.length >= 7 && (lNorm.contains(gNorm) || gNorm.contains(lNorm)) -> 84
+                        lTok.isNotEmpty() && gTok.isNotEmpty() -> {
+                            val ov = lTok.count { t -> gTok.any { it == t || (t.length >= 4 && it.contains(t)) } }.toDouble() / lTok.size
+                            if (ov >= 0.65) (ov * 75).toInt() else 0
+                        }
+                        else -> 0
+                    }
+                    if (sc > bestSc) {
+                        bestSc = sc
+                        bestIdx = gi
+                        if (sc == 100) break
+                    }
+                }
+                return if (bestIdx >= 0) bestIdx to genEntries[bestIdx].third else null
+            }
+
+            val localHit = findBest(cursor, cursor + 16) ?: findBest(0, genEntries.size)
+            if (localHit != null) {
+                if (localHit.first >= cursor) cursor = localHit.first + 1
+                localHit.second
+            } else {
+                -1 // unresolved -> propagate smoothly below
+            }
+        }.toMutableList()
+
+        // Smooth unresolved lines and check we actually found alternating duet parts
+        var carry = 0
+        for (i in assigned.indices) {
+            if (assigned[i] >= 0) carry = assigned[i]
+            else assigned[i] = carry
+        }
+        if (assigned.none { it == 1 }) return null
+        return lines.mapIndexed { idx, line -> line.copy(speakerSide = assigned[idx]) }
+    }
+
     private fun parseFracMs(rawFrac: String): Long {
         if (rawFrac.isEmpty()) return 0L
         val norm = rawFrac.take(3).padEnd(3, '0')
@@ -814,7 +1015,7 @@ class LyricsRepository(context: Context) {
             val contentStart = tags.last().range.last + 1
             val rawText = trimmed.substring(contentStart).trim()
             val cleanText = rawText.replace(wordTagRegex, "$4").replace(Regex("\\s+"), " ").trim()
-            if (cleanText.isEmpty() || creditLineRegex.containsMatchIn(cleanText)) continue
+            if (cleanText.isEmpty() || creditLineRegex.containsMatchIn(cleanText) || bareBracketSectionRegex.matches(cleanText)) continue
 
             for (t in tags) {
                 val min = t.groupValues[1].toLongOrNull() ?: 0L
@@ -828,13 +1029,22 @@ class LyricsRepository(context: Context) {
         val sorted = rawEntries.sortedBy { it.first }
         if (sorted.isEmpty()) return emptyList()
 
-        return sorted.mapIndexed { idx, (startMs, rawText) ->
-            val nextStart = sorted.getOrNull(idx + 1)?.first?.takeIf { it > startMs }
+        // Extract inline voice tags (v1:, v2:, <v1>, etc.) across LRC lines
+        val entryCleanAndTag = sorted.map { (startMs, rawText) ->
+            val strippedForTag = rawText.replace(wordTagRegex, "$4").replace(Regex("\\s+"), " ").trim()
+            val (tag, cleanedNoTag) = extractVoicePrefix(strippedForTag)
+            Triple(startMs, if (tag != null) rawText.replaceFirst(voiceTagPrefixRegex, "$5").trim() else rawText, tag to cleanedNoTag)
+        }
+        val inlineSides = assignSpeakerSides(entryCleanAndTag.map { it.third.first })
+
+        return entryCleanAndTag.mapIndexed { idx, (startMs, rawText, tagAndText) ->
+            val side = inlineSides[idx]
+            val nextStart = entryCleanAndTag.getOrNull(idx + 1)?.first?.takeIf { it > startMs }
                 ?: if (refDurationMs > startMs) refDurationMs else (startMs + 3400L)
             val gapMs = (nextStart - startMs).coerceAtLeast(450L)
 
             val enhancedMatches = wordTagRegex.findAll(rawText).toList()
-            val cleanText = rawText.replace(wordTagRegex, "$4").replace(Regex("\\s+"), " ").trim()
+            val cleanText = tagAndText.second.replace(Regex("\\s+"), " ").trim()
             if (enhancedMatches.isNotEmpty()) {
                 val words = enhancedMatches.mapNotNull { wm ->
                     val wText = wm.groupValues[4].trim()
@@ -847,13 +1057,13 @@ class LyricsRepository(context: Context) {
                 }
                 if (words.isNotEmpty()) {
                     val estEnd = (words.last().startMs + 420L).coerceAtMost(nextStart)
-                    return@mapIndexed LyricLine(startMs, cleanText, words, estEnd)
+                    return@mapIndexed LyricLine(startMs, cleanText, words, estEnd, speakerSide = side)
                 }
             }
 
             val tokens = cleanText.split(Regex("\\s+")).filter { it.isNotEmpty() }
             if (tokens.isEmpty()) {
-                LyricLine(startMs, cleanText, emptyList(), startMs + gapMs.coerceAtMost(3000L))
+                LyricLine(startMs, cleanText, emptyList(), startMs + gapMs.coerceAtMost(3000L), speakerSide = side)
             } else {
                 val weights = tokens.map { wordSpeechWeight(it) }
                 val totalSyllables = tokens.sumOf { countSyllables(it) }.coerceAtLeast(tokens.size)
@@ -866,7 +1076,7 @@ class LyricsRepository(context: Context) {
                     accWeight += weights[wIdx]
                     LyricWord(wStart, token)
                 }
-                LyricLine(startMs, cleanText, words, startMs + singWindowMs)
+                LyricLine(startMs, cleanText, words, startMs + singWindowMs, speakerSide = side)
             }
         }
     }
@@ -908,7 +1118,8 @@ class LyricsRepository(context: Context) {
                     timeMs = o.getLong("t"),
                     text = o.getString("s"),
                     words = words,
-                    endMs = o.optLong("e", -1L)
+                    endMs = o.optLong("e", -1L),
+                    speakerSide = o.optInt("sp", 0)
                 )
             }
             if (lines.isEmpty()) return null
@@ -933,6 +1144,7 @@ class LyricsRepository(context: Context) {
                     .put("t", l.timeMs)
                     .put("s", l.text)
                     .put("e", l.endMs)
+                    .put("sp", l.speakerSide)
                     .put("w", wArr)
             )
         }

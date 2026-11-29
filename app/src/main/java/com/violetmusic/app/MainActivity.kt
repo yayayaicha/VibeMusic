@@ -4901,6 +4901,7 @@ private fun KaraokeLyricsView(
                 isLoading -> CircularProgressIndicator(color = VioletBlackPalette.AccentSoft)
                 lyrics.isEmpty() -> Text("Текст песни не найден", color = VioletBlackPalette.TextSubdued)
                 else -> {
+                    val hasDuetSides = remember(lyrics) { lyrics.any { it.speakerSide == 1 } }
                     LazyColumn(
                         state = listState,
                         verticalArrangement = Arrangement.spacedBy(18.dp),
@@ -4909,30 +4910,32 @@ private fun KaraokeLyricsView(
                     ) {
                         itemsIndexed(lyrics) { idx, line ->
                             val isActive = idx == activeIdx
-                            val scale by animateFloatAsState(
-                                targetValue = if (isActive) 1.02f else 0.98f,
-                                animationSpec = tween(220),
-                                label = "lineScale"
-                            )
+                            val isRightSinger = hasDuetSides && line.speakerSide == 1
 
                             Box(
+                                contentAlignment = if (isRightSinger) Alignment.CenterEnd else Alignment.CenterStart,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .graphicsLayer {
-                                        scaleX = scale
-                                        scaleY = scale
-                                    }
                                     .clip(RoundedCornerShape(14.dp))
                                     .clickable(enabled = line.timeMs >= 0) {
                                         if (line.timeMs >= 0) onSeek(line.timeMs)
                                     }
-                                    .padding(vertical = 4.dp, horizontal = 2.dp)
+                                    .padding(
+                                        start = if (isRightSinger) 40.dp else 2.dp,
+                                        end = if (hasDuetSides && !isRightSinger) 40.dp else 2.dp,
+                                        top = 4.dp,
+                                        bottom = 4.dp
+                                    )
                             ) {
                                 val words = line.words
                                 if (isActive && words.isNotEmpty()) {
                                     FlowRow(
-                                        horizontalArrangement = Arrangement.spacedBy(7.dp),
-                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                        horizontalArrangement = Arrangement.spacedBy(
+                                            space = 6.dp,
+                                            alignment = if (isRightSinger) Alignment.End else Alignment.Start
+                                        ),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                        modifier = Modifier.fillMaxWidth()
                                     ) {
                                         words.forEachIndexed { wIdx, word ->
                                             val nextWordStart = words.getOrNull(wIdx + 1)?.startMs
@@ -4975,14 +4978,19 @@ private fun KaraokeLyricsView(
                                     Text(
                                         text = line.text,
                                         color = Color.White.copy(alpha = distAlpha),
-                                        fontSize = if (isActive) 25.sp else 21.sp,
-                                        fontWeight = if (isActive) FontWeight.ExtraBold else FontWeight.Bold,
-                                        lineHeight = if (isActive) 32.sp else 27.sp,
-                                        modifier = if (lineBlur > 0.dp) {
-                                            Modifier.blur(lineBlur, edgeTreatment = BlurredEdgeTreatment.Unbounded)
-                                        } else {
-                                            Modifier
-                                        }
+                                        fontSize = 23.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        lineHeight = 30.sp,
+                                        textAlign = if (isRightSinger) TextAlign.End else TextAlign.Start,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .then(
+                                                if (lineBlur > 0.dp) {
+                                                    Modifier.blur(lineBlur, edgeTreatment = BlurredEdgeTreatment.Unbounded)
+                                                } else {
+                                                    Modifier
+                                                }
+                                            )
                                     )
                                 }
                             }
@@ -5021,9 +5029,9 @@ private fun KaraokeAnimatedWord(
             Text(
                 text = text,
                 color = Color.White.copy(alpha = 0.34f),
-                fontSize = 25.sp,
+                fontSize = 23.sp,
                 fontWeight = FontWeight.ExtraBold,
-                lineHeight = 32.sp,
+                lineHeight = 30.sp,
                 modifier = Modifier.blur(2.4.dp, edgeTreatment = BlurredEdgeTreatment.Unbounded)
             )
         }
@@ -5040,9 +5048,9 @@ private fun KaraokeAnimatedWord(
                 Text(
                     text = text,
                     color = Color.White.copy(alpha = 0.34f),
-                    fontSize = 25.sp,
+                    fontSize = 23.sp,
                     fontWeight = FontWeight.ExtraBold,
-                    lineHeight = 32.sp,
+                    lineHeight = 30.sp,
                     modifier = Modifier
                         .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
                         .drawWithContent {
@@ -5063,9 +5071,9 @@ private fun KaraokeAnimatedWord(
                 Text(
                     text = text,
                     color = Color.White,
-                    fontSize = 25.sp,
+                    fontSize = 23.sp,
                     fontWeight = FontWeight.ExtraBold,
-                    lineHeight = 32.sp,
+                    lineHeight = 30.sp,
                     modifier = Modifier
                         .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
                         .drawWithContent {
@@ -5088,9 +5096,9 @@ private fun KaraokeAnimatedWord(
             Text(
                 text = text,
                 color = Color.White,
-                fontSize = 25.sp,
+                fontSize = 23.sp,
                 fontWeight = FontWeight.ExtraBold,
-                lineHeight = 32.sp
+                lineHeight = 30.sp
             )
         }
     }
