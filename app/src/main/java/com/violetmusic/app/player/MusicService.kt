@@ -205,15 +205,16 @@ class MusicService : MediaSessionService() {
             .setUsage(C.USAGE_MEDIA)
             .build()
 
-        // Use shared OkHttp connection pool + CBR bitrate seek map for all progressive MP3s (instant seeking anywhere 0:00..End)
-        val okHttpDataSource = OkHttpDataSource.Factory(app.musicRepository.sharedHttp)
+        // Dedicated streamHttp (without 15s callTimeout) + CBR bitrate seek map for instant MP3/HLS seeking
+        val okHttpDataSource = OkHttpDataSource.Factory(app.musicRepository.streamHttp)
         val dataSourceFactory = DefaultDataSource.Factory(this, okHttpDataSource)
         val extractorsFactory = DefaultExtractorsFactory()
             .setMp3ExtractorFlags(Mp3Extractor.FLAG_ENABLE_CONSTANT_BITRATE_SEEKING_ALWAYS)
         val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
 
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(8_000, 30_000, 500, 1_500)
+            .setBufferDurationsMs(8_000, 45_000, 500, 1_500)
+            .setBackBuffer(60_000, true)
             .build()
 
         player = ExoPlayer.Builder(this)

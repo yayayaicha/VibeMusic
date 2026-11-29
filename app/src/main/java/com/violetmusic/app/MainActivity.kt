@@ -1190,7 +1190,7 @@ private fun CanvasVideoPlayer(
 
     val exoPlayer = remember(canvasClip.videoUrl) {
         val app = context.applicationContext as VioletMusicApp
-        val okHttpFactory = OkHttpDataSource.Factory(app.musicRepository.sharedHttp)
+        val okHttpFactory = OkHttpDataSource.Factory(app.musicRepository.streamHttp)
         val dataSourceFactory = DefaultDataSource.Factory(context, okHttpFactory)
         val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
         ExoPlayerInstance.Builder(context)

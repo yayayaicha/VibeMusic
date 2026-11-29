@@ -18,7 +18,7 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 class LyricsRepository(context: Context) {
-    private val prefs = context.getSharedPreferences("violet_lyrics_cache_v9", Context.MODE_PRIVATE)
+    private val prefs = context.getSharedPreferences("violet_lyrics_cache_v10", Context.MODE_PRIVATE)
     private val syncPrefs = context.getSharedPreferences("violet_lyrics_sync_v2", Context.MODE_PRIVATE)
     private val client = OkHttpClient.Builder()
         .connectTimeout(6, TimeUnit.SECONDS)
@@ -301,7 +301,6 @@ class LyricsRepository(context: Context) {
                             var finalFast = fastHit
                             if (isDuetFast && fastHit.lines.none { it.speakerSide == 1 }) {
                                 val attributed = enrichDuetSidesFromGenius(fastHit.lines, parsedQuery, null)
-                                    ?: estimateDuetSidesFromStructure(fastHit.lines, fastPlainHint)
                                 if (attributed != null) finalFast = fastHit.copy(lines = attributed)
                             }
                             saveCachedResult(cacheKey, finalFast)
@@ -556,7 +555,6 @@ class LyricsRepository(context: Context) {
                 (canonicalMeta != null && looksLikeCollabArtist(canonicalMeta.artist))
             if (isDuetTrack && chosen.lines.size >= 4 && chosen.lines.none { it.speakerSide == 1 }) {
                 val attributed = enrichDuetSidesFromGenius(chosen.lines, parsedQuery, canonicalMeta)
-                    ?: estimateDuetSidesFromStructure(chosen.lines, bestPlainHint)
                 if (attributed != null) {
                     chosen = chosen.copy(lines = attributed)
                 }
@@ -1028,131 +1026,27 @@ class LyricsRepository(context: Context) {
             }
         }.toMutableList()
 
-        // Smooth unresolved lines and check we actually found alternating duet parts
+        // Smooth unresolved lines and isolated 1-2 line flickers so one singer never jumps back and forth
         var carry = 0
         for (i in assigned.indices) {
             if (assigned[i] >= 0) carry = assigned[i]
             else assigned[i] = carry
         }
+        if (assigned.size >= 5) {
+            for (i in 1 until assigned.size - 1) {
+                if (assigned[i] != assigned[i - 1] && assigned[i] != assigned[i + 1] && assigned[i - 1] == assigned[i + 1]) {
+                    assigned[i] = assigned[i - 1]
+                }
+            }
+            for (i in 1 until assigned.size - 2) {
+                if (assigned[i] == assigned[i + 1] && assigned[i] != assigned[i - 1] && assigned[i - 1] == assigned[i + 2]) {
+                    assigned[i] = assigned[i - 1]
+                    assigned[i + 1] = assigned[i - 1]
+                }
+            }
+        }
         if (assigned.none { it == 1 }) return null
         return lines.mapIndexed { idx, line -> line.copy(speakerSide = assigned[idx]) }
-    }
-
-    private fun estimateDuetSidesFromStructure(
-        lines: List<LyricLine>,
-        plainHint: String
-    ): List<LyricLine>? {
-        if (lines.size < 6) return null
-        val n = lines.size
-        val sectionStart = BooleanArray(n)
-        sectionStart[0] = true
-
-        // 1. Align blank-line stanza boundaries from plainLyrics if available
-        if (plainHint.isNotBlank()) {
-            val stanzas = plainHint.split(Regex("""\r?\n\s*\r?\n+"""))
-                .map { blk ->
-                    blk.lines().map { it.trim() }.filter { it.isNotBlank() && !bareBracketSectionRegex.matches(it) }
-                }
-                .filter { it.isNotEmpty() }
-            if (stanzas.size >= 2) {
-                var lCursor = 0
-                for (stIdx in stanzas.indices) {
-                    val firstLineNorm = normalizeMatch(stanzas[stIdx].first())
-                    if (firstLineNorm.length < 3) continue
-                    for (li in lCursor until n) {
-                        val ln = normalizeMatch(lines[li].text)
-                        if (ln == firstLineNorm || (ln.length >= 6 && firstLineNorm.length >= 6 && (ln.contains(firstLineNorm) || firstLineNorm.contains(ln)))) {
-                            sectionStart[li] = true
-                            lCursor = li + 1
-                            break
-                        }
-                    }
-                }
-            }
-        }
-
-        // 2. Also detect real vocal turn pauses (>= 5.2s after >= 4 lines) without splitting 3-line pre-choruses early
-        var linesSinceBoundary = 0
-        for (i in 0 until n) {
-            if (sectionStart[i]) {
-                linesSinceBoundary = 1
-                continue
-            }
-            val gapMs = if (i > 0 && lines[i].timeMs > 0L && lines[i - 1].timeMs >= 0L) {
-                lines[i].timeMs - lines[i - 1].timeMs
-            } else 0L
-            if ((gapMs >= 5200L && linesSinceBoundary >= 4) || gapMs >= 6800L) {
-                sectionStart[i] = true
-                linesSinceBoundary = 1
-            } else {
-                linesSinceBoundary++
-            }
-        }
-
-        // Build consolidated sections (merge 1..3 line pre-chorus/bridge transitions so turns don't flip 3 lines early)
-        val sections = mutableListOf<IntRange>()
-        var sStart = 0
-        for (i in 1 until n) {
-            if (sectionStart[i] && i - sStart >= 4) {
-                sections.add(sStart until i)
-                sStart = i
-            }
-        }
-        sections.add(sStart until n)
-
-        // Fallback split if lyrics had neither blank-line stanzas nor pauses
-        if (sections.size < 2) {
-            val mid = (n / 2).coerceIn(3, n - 3)
-            sections.clear()
-            sections.add(0 until mid)
-            sections.add(mid until n)
-        }
-
-        // Assign alternating left/right while keeping repeating chorus lines on the same side
-        val secSide = IntArray(sections.size)
-        val secLineSets = sections.map { r ->
-            r.map { normalizeMatch(lines[it].text) }.filter { it.length >= 4 }.toSet()
-        }
-        var nextSide = 0
-        for (sIdx in sections.indices) {
-            if (sIdx == 0) {
-                secSide[0] = 0
-                nextSide = 1
-                continue
-            }
-            val curSet = secLineSets[sIdx]
-            var matchedSide = -1
-            if (curSet.isNotEmpty()) {
-                for (prevIdx in 0 until sIdx) {
-                    val prevSet = secLineSets[prevIdx]
-                    if (prevSet.isEmpty()) continue
-                    val overlap = curSet.count { it in prevSet }.toDouble() / curSet.size.coerceAtLeast(1)
-                    if (overlap >= 0.45) {
-                        matchedSide = secSide[prevIdx]
-                        break
-                    }
-                }
-            }
-            if (matchedSide >= 0) {
-                secSide[sIdx] = matchedSide
-            } else {
-                secSide[sIdx] = nextSide
-                nextSide = 1 - nextSide
-            }
-        }
-
-        if (secSide.none { it == 1 } && sections.size >= 2) {
-            secSide[1] = 1
-        }
-
-        val out = lines.toMutableList()
-        sections.forEachIndexed { sIdx, range ->
-            val side = secSide[sIdx]
-            for (i in range) {
-                out[i] = out[i].copy(speakerSide = side)
-            }
-        }
-        return if (out.any { it.speakerSide == 1 }) out else null
     }
 
     private fun parseFracMs(rawFrac: String): Long {

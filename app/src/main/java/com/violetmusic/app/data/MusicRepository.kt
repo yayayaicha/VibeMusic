@@ -39,6 +39,13 @@ class MusicRepository(private val context: Context) {
         .followRedirects(true)
         .build()
 
+    // Dedicated HTTP client for long-lived audio/video streams & Range seeks (no callTimeout)
+    val streamHttp: OkHttpClient = sharedHttp.newBuilder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
+        .callTimeout(0, TimeUnit.MILLISECONDS)
+        .build()
+
     private data class CachedStream(val url: String, val format: String, val expiresAtMs: Long)
 
     @Volatile
@@ -746,12 +753,21 @@ class MusicRepository(private val context: Context) {
         return "$username (SoundCloud)" to unique
     }
 
-    suspend fun resolveStream(track: Track, forceFresh: Boolean = false): Track = withContext(Dispatchers.IO) {
+    suspend fun resolveStream(
+        track: Track,
+        forceFresh: Boolean = false,
+        bypassUnseekableOffline: Boolean = false
+    ): Track = withContext(Dispatchers.IO) {
         if (track.isLocal) return@withContext track
-        if (isUriReadable(track.downloadedUri)) {
+        val netOnline = isNetworkAvailable()
+        val isLegacyBrokenHlsDownload = track.formatInfo.contains("HLS", ignoreCase = true)
+        if (!forceFresh && !bypassUnseekableOffline && isUriReadable(track.downloadedUri) && (!isLegacyBrokenHlsDownload || !netOnline)) {
             return@withContext track.copy(streamUrl = track.downloadedUri)
         }
-        if (!isNetworkAvailable()) {
+        if (!netOnline) {
+            if (isUriReadable(track.downloadedUri)) {
+                return@withContext track.copy(streamUrl = track.downloadedUri)
+            }
             throw IllegalStateException("Нет интернета — этот трек не скачан")
         }
 
@@ -1062,12 +1078,43 @@ class MusicRepository(private val context: Context) {
 
         val ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 
-        // 1. Official Apple Music animated album art (.m3u8)
+        fun normClipStr(s: String): String = s
+            .replace('ё', 'е').replace('Ё', 'Е')
+            .lowercase()
+            .replace(Regex("""[^\p{L}\p{N}\s]"""), " ")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+
+        fun clipTitleMatches(candTitle: String, targetTitle: String): Boolean {
+            val ct = normClipStr(candTitle)
+            val tt = normClipStr(targetTitle)
+            if (ct.isBlank() || tt.isBlank()) return false
+            if (ct == tt || ct.contains(tt)) return true
+            val tTokens = tt.split(" ").filter { it.length >= 2 }
+            val cTokens = ct.split(" ").filter { it.length >= 2 }.toSet()
+            if (tTokens.isEmpty()) return false
+            val hits = tTokens.count { t -> cTokens.any { it == t || (t.length >= 4 && it.contains(t)) } }
+            return hits.toDouble() / tTokens.size >= 0.85
+        }
+
+        fun clipArtistMatches(candArtistOrTitle: String, candUploader: String, targetArtist: String): Boolean {
+            val ta = normClipStr(targetArtist)
+            if (ta.isBlank()) return false
+            val haystack = "${normClipStr(candArtistOrTitle)} ${normClipStr(candUploader)}"
+            if (haystack.contains(ta)) return true
+            val aTokens = ta.split(" ").filter { it.length >= 2 }
+            val hTokens = haystack.split(" ").filter { it.length >= 2 }.toSet()
+            if (aTokens.isEmpty()) return false
+            val hits = aTokens.count { t -> hTokens.any { it == t } }
+            return hits == aTokens.size || (aTokens.size >= 2 && hits.toDouble() / aTokens.size >= 0.5)
+        }
+
+        // 1. Official Apple Music animated album art (.m3u8) — ТОЛЬКО при точном совпадении названия и артиста
         val appleMotion = withTimeoutOrNull(3800L) {
             try {
                 val term = URLEncoder.encode("$cleanArtist $cleanTitle".trim(), "UTF-8")
                 val searchReq = Request.Builder()
-                    .url("https://itunes.apple.com/search?term=$term&entity=song&limit=4")
+                    .url("https://itunes.apple.com/search?term=$term&entity=song&limit=5")
                     .header("User-Agent", ua)
                     .build()
                 val albumUrl = sharedHttp.newCall(searchReq).execute().use { resp ->
@@ -1077,16 +1124,14 @@ class MusicRepository(private val context: Context) {
                     for (i in 0 until results.length()) {
                         val item = results.optJSONObject(i) ?: continue
                         val cUrl = item.optString("collectionViewUrl", "")
-                        if (cUrl.startsWith("https://music.apple.com/")) {
-                            val tName = item.optString("trackName", "")
-                            val aName = item.optString("artistName", "")
-                            val titleOk = tName.contains(cleanTitle, ignoreCase = true) || cleanTitle.contains(tName, ignoreCase = true)
-                            val artistOk = cleanArtist.isBlank() || aName.contains(cleanArtist, ignoreCase = true) || cleanArtist.contains(aName, ignoreCase = true)
-                            if (titleOk && artistOk) {
-                                pickedUrl = cUrl
-                                break
-                            }
-                            if (pickedUrl == null) pickedUrl = cUrl
+                        if (!cUrl.startsWith("https://music.apple.com/")) continue
+                        val tName = item.optString("trackName", "")
+                        val aName = item.optString("artistName", "")
+                        val titleOk = clipTitleMatches(tName, cleanTitle)
+                        val artistOk = cleanArtist.isBlank() || clipArtistMatches(aName, tName, cleanArtist)
+                        if (titleOk && artistOk) {
+                            pickedUrl = cUrl
+                            break
                         }
                     }
                     pickedUrl
@@ -1118,57 +1163,56 @@ class MusicRepository(private val context: Context) {
             return@withContext appleMotion
         }
 
-        // 2. Real YouTube Official Music Video clip (10-second muted visual hook)
-        val ytClip = withTimeoutOrNull(5200L) {
-            try {
-                val yt = ServiceList.YouTube
-                val searchQ = if (cleanArtist.isNotBlank()) "$cleanArtist $cleanTitle official music video" else "$cleanTitle official video"
-                val qh = yt.searchQHFactory.fromQuery(searchQ, listOf("videos"), "")
-                val search = SearchInfo.getInfo(yt, qh)
-                val rejectRegex = Regex("""(?i)(?:\btopic\b|official\s*audio|\baudio\b|lyric\s*video|\blyrics\b|текст|sped\s*-?\s*up|speed\s*-?\s*up|slowed|reverb|nightcore|instrumental|karaoke|type\s*beat|reaction|podcast|interview|1\s*hour)""")
+        // 2. Real YouTube Official Music Video clip — ТОЛЬКО при жёстком совпадении И артиста, И полного названия
+        if (cleanArtist.isNotBlank()) {
+            val ytClip = withTimeoutOrNull(5200L) {
+                try {
+                    val yt = ServiceList.YouTube
+                    val searchQ = "$cleanArtist $cleanTitle official music video"
+                    val qh = yt.searchQHFactory.fromQuery(searchQ, listOf("videos"), "")
+                    val search = SearchInfo.getInfo(yt, qh)
+                    val rejectRegex = Regex("""(?i)(?:\btopic\b|official\s*audio|\baudio\b|lyric\s*video|\blyrics\b|текст|cover|кавер|remix|ремикс|sped\s*-?\s*up|speed\s*-?\s*up|slowed|reverb|nightcore|instrumental|karaoke|type\s*beat|reaction|реакция|podcast|interview|live|концерт|ai\b|нейросеть|shorts|fan\s*video|1\s*hour)""")
 
-                val candidates = search.relatedItems.filterIsInstance<StreamInfoItem>()
-                    .filter { it.duration in 20L..540L }
-                    .mapNotNull { item ->
-                        val vName = item.name.orEmpty()
-                        val uploader = item.uploaderName.orEmpty()
-                        if (rejectRegex.containsMatchIn("$vName $uploader")) return@mapNotNull null
+                    val candidates = search.relatedItems.filterIsInstance<StreamInfoItem>()
+                        .filter { it.duration in 40L..480L }
+                        .mapNotNull { item ->
+                            val vName = item.name.orEmpty()
+                            val uploader = item.uploaderName.orEmpty()
+                            if (rejectRegex.containsMatchIn("$vName $uploader")) return@mapNotNull null
+                            if (!clipTitleMatches(vName, cleanTitle)) return@mapNotNull null
+                            if (!clipArtistMatches(vName, uploader, cleanArtist)) return@mapNotNull null
 
-                        var score = 0
-                        if (cleanTitle.split(" ").any { w -> w.length >= 2 && vName.contains(w, ignoreCase = true) }) score += 25
-                        if (vName.contains(cleanTitle, ignoreCase = true)) score += 35
-                        if (cleanArtist.isNotBlank() && (vName.contains(cleanArtist, ignoreCase = true) || uploader.contains(cleanArtist, ignoreCase = true))) score += 45
-                        if (Regex("""(?i)(?:official\s*(?:music\s*)?video|music\s*video|visualizer|клип|\bmv\b)""").containsMatchIn(vName)) score += 90
-                        if (uploader.contains("VEVO", ignoreCase = true)) score += 70
-                        if (item.viewCount > 500_000L) score += 20
-                        item to score
-                    }
-                    .filter { it.second >= 75 }
-                    .sortedByDescending { it.second }
+                            val isOfficialVideo = Regex("""(?i)(?:official\s*(?:music\s*)?video|music\s*video|\bmv\b|клип)""").containsMatchIn(vName)
+                            val isOfficialChannel = uploader.contains("VEVO", ignoreCase = true) ||
+                                clipArtistMatches(uploader, "", cleanArtist)
+                            if (!isOfficialVideo && !isOfficialChannel) return@mapNotNull null
 
-                val bestItem = candidates.firstOrNull()?.first ?: return@withTimeoutOrNull null
-                val info = StreamInfo.getInfo(yt, bestItem.url)
-                val chosenVideo = pickBestCanvasVideoStream(info.videoOnlyStreams)
-                    ?: pickBestCanvasVideoStream(info.videoStreams)
-                    ?: return@withTimeoutOrNull null
+                            var score = 100
+                            if (normClipStr(vName).contains(normClipStr(cleanTitle))) score += 40
+                            if (isOfficialVideo) score += 80
+                            if (isOfficialChannel) score += 60
+                            if (item.viewCount > 200_000L) score += 20
+                            item to score
+                        }
+                        .filter { it.second >= 180 }
+                        .sortedByDescending { it.second }
 
-                val totalMs = (info.duration * 1000L).coerceAtLeast(bestItem.duration * 1000L)
-                val (startMs, endMs) = when {
-                    totalMs >= 55_000L -> {
-                        val s = (totalMs * 0.28).toLong().coerceIn(20_000L, 55_000L)
-                        s to (s + 10_000L).coerceAtMost(totalMs - 2_000L)
-                    }
-                    totalMs >= 20_000L -> 2_000L to minOf(totalMs - 1_000L, 12_000L)
-                    else -> 0L to -1L
+                    val bestItem = candidates.firstOrNull()?.first ?: return@withTimeoutOrNull null
+                    val info = StreamInfo.getInfo(yt, bestItem.url)
+                    val chosenVideo = pickBestCanvasVideoStream(info.videoOnlyStreams)
+                        ?: pickBestCanvasVideoStream(info.videoStreams)
+                        ?: return@withTimeoutOrNull null
+
+                    // Проигрываем без искусственной обрезки clipEndMs, чтобы видео не замирало посередине
+                    CanvasClip(videoUrl = chosenVideo.content, clipStartMs = 0L, clipEndMs = -1L, sourceLabel = "Клип")
+                } catch (_: Throwable) {
+                    null
                 }
-                CanvasClip(videoUrl = chosenVideo.content, clipStartMs = startMs, clipEndMs = endMs, sourceLabel = "Клип")
-            } catch (_: Throwable) {
-                null
             }
-        }
-        if (ytClip != null) {
-            canvasCache[cacheKey] = ytClip
-            return@withContext ytClip
+            if (ytClip != null) {
+                canvasCache[cacheKey] = ytClip
+                return@withContext ytClip
+            }
         }
 
         canvasMissCache[cacheKey] = System.currentTimeMillis()

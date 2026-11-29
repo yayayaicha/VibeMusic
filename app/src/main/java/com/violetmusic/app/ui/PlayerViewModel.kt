@@ -22,6 +22,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
@@ -84,6 +85,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private var seekTargetMs = -1L
     private var seekHoldUntilMs = 0L
     private var lockedDurationMediaId: String? = null
+    private var unseekableBypassMediaId: String? = null
     private var pendingMediaItem: MediaItem? = null
 
     private val _isOffline = MutableStateFlow(!repo.isNetworkAvailable())
@@ -542,6 +544,15 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                             else -> curDur
                         }
 
+                        if (!curTrack.isLocal && !ctrl.isCurrentMediaItemSeekable &&
+                            !curTrack.downloadedUri.isNullOrBlank() &&
+                            repo.isNetworkAvailable() &&
+                            unseekableBypassMediaId != curTrack.id
+                        ) {
+                            unseekableBypassMediaId = curTrack.id
+                            playAtIndex(_currentIndex.value, forceFreshStream = false, bypassOffline = true, seekAfterLoadMs = pos)
+                        }
+
                         if (stableDur > 0L && stableDur != _durationMs.value) {
                             _durationMs.value = stableDur
                             if (!lyricSpeedManuallyLocked && resolvedDurationForLyrics <= 15000L && stableDur > 15000L && lyricOriginalDurationMs > 15000L) {
@@ -822,7 +833,12 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    private fun playAtIndex(index: Int, forceFreshStream: Boolean = false) {
+    private fun playAtIndex(
+        index: Int,
+        forceFreshStream: Boolean = false,
+        bypassOffline: Boolean = false,
+        seekAfterLoadMs: Long = 0L
+    ) {
         val list = _queue.value
         if (index !in list.indices) return
         _currentIndex.value = index
@@ -830,7 +846,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         _loopA.value = null
         _loopB.value = null
         lockedDurationMediaId = null
-        _positionMs.value = 0L
+        if (!bypassOffline) unseekableBypassMediaId = null
+        _positionMs.value = seekAfterLoadMs.coerceAtLeast(0L)
         _durationMs.value = track.durationMs.coerceAtLeast(0L)
         lastWidgetLyric = ""
         lastPrev3WidgetLyric = ""
@@ -853,7 +870,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             _isLoadingTrack.value = true
             _errorMsg.value = null
             try {
-                val resolved = repo.resolveStream(track, forceFresh = forceFreshStream)
+                val resolved = repo.resolveStream(
+                    track,
+                    forceFresh = forceFreshStream,
+                    bypassUnseekableOffline = bypassOffline
+                )
                 val updatedQueue = _queue.value.toMutableList()
                 if (index in updatedQueue.indices) updatedQueue[index] = resolved
                 _queue.value = updatedQueue
@@ -871,16 +892,27 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     }
                     .build()
 
+                val streamUrl = resolved.streamUrl ?: throw IllegalStateException("Пустая ссылка потока")
                 val mediaItem = MediaItem.Builder()
-                    .setUri(resolved.streamUrl ?: throw IllegalStateException("Пустая ссылка потока"))
+                    .setUri(streamUrl)
                     .setMediaId(resolved.id)
                     .setMediaMetadata(metadata)
+                    .apply {
+                        if (streamUrl.contains(".m3u8", ignoreCase = true) || resolved.formatInfo.contains("HLS", ignoreCase = true)) {
+                            setMimeType(MimeTypes.APPLICATION_M3U8)
+                        }
+                    }
                     .build()
 
                 val ctrl = controller
                 if (ctrl != null) {
                     ctrl.setMediaItem(mediaItem)
                     ctrl.prepare()
+                    if (seekAfterLoadMs > 500L) {
+                        seekTargetMs = seekAfterLoadMs
+                        seekHoldUntilMs = android.os.SystemClock.elapsedRealtime() + 2400L
+                        ctrl.seekTo(seekAfterLoadMs)
+                    }
                     applyPlaybackParameters(ctrl)
                     ctrl.volume = 1f
                     ctrl.play()
@@ -1104,8 +1136,16 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     fun seekTo(ms: Long) {
         val ctrl = controller ?: return
-        val maxDur = maxOf(_durationMs.value, ctrl.duration.takeIf { it > 0L && it < 3_600_000L } ?: 0L, _currentTrack.value?.durationMs ?: 0L)
+        val curTrack = _currentTrack.value
+        val maxDur = maxOf(_durationMs.value, ctrl.duration.takeIf { it > 0L && it < 3_600_000L } ?: 0L, curTrack?.durationMs ?: 0L)
         val safeMs = if (maxDur > 2000L) ms.coerceIn(0L, maxDur - 500L) else ms.coerceAtLeast(0L)
+        if (curTrack != null && !curTrack.isLocal && !ctrl.isCurrentMediaItemSeekable &&
+            !curTrack.downloadedUri.isNullOrBlank() && repo.isNetworkAvailable() && unseekableBypassMediaId != curTrack.id
+        ) {
+            unseekableBypassMediaId = curTrack.id
+            playAtIndex(_currentIndex.value, forceFreshStream = false, bypassOffline = true, seekAfterLoadMs = safeMs)
+            return
+        }
         seekTargetMs = safeMs
         seekHoldUntilMs = android.os.SystemClock.elapsedRealtime() + 2200L
         _positionMs.value = safeMs
