@@ -18,7 +18,7 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 class LyricsRepository(context: Context) {
-    private val prefs = context.getSharedPreferences("violet_lyrics_cache_v6", Context.MODE_PRIVATE)
+    private val prefs = context.getSharedPreferences("violet_lyrics_cache_v7", Context.MODE_PRIVATE)
     private val syncPrefs = context.getSharedPreferences("violet_lyrics_sync_v2", Context.MODE_PRIVATE)
     private val client = OkHttpClient.Builder()
         .connectTimeout(6, TimeUnit.SECONDS)
@@ -68,7 +68,18 @@ class LyricsRepository(context: Context) {
         """(?i)^\[(купле?т|припев|предприпев|бридж|интро|аутро|постприпев|переход|партия|вступление|концовка|сэмпл|интерлюдия|verse|chorus|pre-?chorus|post-?chorus|bridge|intro|outro|hook|refrain|part|interlude|skit|solo|sampled)[^:\]]*(?:[:—–-]\s*([^\]]+))?\]$"""
     )
     private val bareBracketSectionRegex = Regex("""^\[[^\]]{2,64}\]$""")
-    private val multiArtistInlineRegex = Regex("""(?i)\b(?:feat\.?|ft\.?|vs\.?|with|при\s+уч\.?)\b|[&×+,/]""")
+    private val featInlineRegex = Regex("""(?i)\b(?:feat\.?|ft\.?|featuring|vs\.?|with|при\s+уч\.?)\b""")
+    private val artistCollabSepRegex = Regex("""\s*(?:,|&|;|×|\s+x\s+|\s+и\s+)\s*""", RegexOption.IGNORE_CASE)
+
+    private fun looksLikeCollabArtist(artistStr: String): Boolean {
+        if (artistStr.isBlank()) return false
+        val cleaned = artistStr.replace(parenNoiseRegex, " ").trim()
+        if (featInlineRegex.containsMatchIn(cleaned)) return true
+        val parts = cleaned.split(artistCollabSepRegex)
+            .map { it.trim() }
+            .filter { it.length >= 2 && !junkUploaderRegex.containsMatchIn(it) }
+        return parts.distinct().size >= 2
+    }
 
     data class ParsedTrackQuery(
         val cleanArtist: String,
@@ -258,11 +269,15 @@ class LyricsRepository(context: Context) {
                             .url("https://lrclib.net/api/get?artist_name=$encA&track_name=$encT&duration=$durSec")
                             .header("User-Agent", "VibeMusic/4.8")
                             .build()
+                        var fastPlainHint = ""
+                        var fastArtistHint = ""
                         val fastHit = client.newCall(getReq).execute().use { resp ->
                             if (!resp.isSuccessful) null
                             else {
                                 val obj = JSONObject(resp.body?.string() ?: "{}")
                                 val synced = obj.optString("syncedLyrics", "")
+                                fastPlainHint = obj.optString("plainLyrics", "")
+                                fastArtistHint = obj.optString("artistName", "")
                                 if (synced.isNotBlank()) {
                                     val candDurMs = (obj.optDouble("duration", -1.0) * 1000.0).toLong().coerceAtLeast(0L)
                                     val parsed = parseLrcWithWordTiming(synced, if (candDurMs > 0) candDurMs else durationMs)
@@ -280,11 +295,15 @@ class LyricsRepository(context: Context) {
                         }
                         if (fastHit != null) {
                             val isDuetFast = parsedQuery.allArtists.size >= 2 ||
-                                multiArtistInlineRegex.containsMatchIn(title) ||
-                                multiArtistInlineRegex.containsMatchIn(artist)
-                            val finalFast = if (isDuetFast && fastHit.lines.none { it.speakerSide == 1 }) {
-                                enrichDuetSidesFromGenius(fastHit.lines, parsedQuery, null)?.let { fastHit.copy(lines = it) } ?: fastHit
-                            } else fastHit
+                                featInlineRegex.containsMatchIn(title) ||
+                                looksLikeCollabArtist(artist) ||
+                                looksLikeCollabArtist(fastArtistHint)
+                            var finalFast = fastHit
+                            if (isDuetFast && fastHit.lines.none { it.speakerSide == 1 }) {
+                                val attributed = enrichDuetSidesFromGenius(fastHit.lines, parsedQuery, null)
+                                    ?: estimateDuetSidesFromStructure(fastHit.lines, fastPlainHint)
+                                if (attributed != null) finalFast = fastHit.copy(lines = attributed)
+                            }
                             saveCachedResult(cacheKey, finalFast)
                             return@withContext finalFast
                         }
@@ -364,6 +383,8 @@ class LyricsRepository(context: Context) {
 
             var bestResult: LyricsLoadResult? = null
             var bestScore = Int.MIN_VALUE
+            var bestPlainHint = ""
+            var bestCandArtistHint = ""
             var bestPlainLines: List<LyricLine>? = null
             var bestPlainScore = Int.MIN_VALUE
 
@@ -384,12 +405,15 @@ class LyricsRepository(context: Context) {
                                 if (baseScore <= -500) continue
 
                                 val synced = obj.optString("syncedLyrics", "")
+                                val plain = obj.optString("plainLyrics", "")
                                 if (synced.isNotBlank()) {
                                     val parsed = parseLrcWithWordTiming(synced, if (candDurMs > 0) candDurMs else durationMs)
                                     if (isValidSyncedLrc(parsed, candDurMs)) {
                                         val score = baseScore + parsed.size.coerceAtMost(45)
                                         if (score > bestScore) {
                                             bestScore = score
+                                            bestPlainHint = plain
+                                            bestCandArtistHint = candArtist
                                             val lastT = parsed.lastOrNull()?.timeMs ?: 0L
                                             val speed = estimateSpeedForDuration(
                                                 actualDurationMs = durationMs,
@@ -408,11 +432,13 @@ class LyricsRepository(context: Context) {
                                         }
                                     }
                                 } else {
-                                    val plain = obj.optString("plainLyrics", "")
                                     if (plain.isNotBlank() && baseScore > bestPlainScore) {
-                                        val lines = plain.lines().filter { it.isNotBlank() }.map { LyricLine(-1L, it.trim()) }
+                                        val lines = parsePlainLinesWithSpeakers(plain.lines(), parsedQuery.allArtists)
+                                            .map { (txt, side) -> LyricLine(-1L, txt, speakerSide = side) }
                                         if (lines.size >= 3) {
                                             bestPlainScore = baseScore
+                                            bestPlainHint = plain
+                                            bestCandArtistHint = candArtist
                                             bestPlainLines = lines
                                         }
                                     }
@@ -515,14 +541,15 @@ class LyricsRepository(context: Context) {
                 tempoMode = parsedQuery.tempoMode,
                 explicitSpeed = parsedQuery.explicitSpeed
             )
-            // Для дуэтов / фитов с синхронизированным текстом пробуем разметить партии первого (слева) и второго (справа) по Genius
-            val isSyncedChoice = chosen.lines.firstOrNull()?.timeMs?.let { it >= 0L } == true
+            // Для дуэтов / фитов размечаем партии первого (слева) и второго (справа)
             val isDuetTrack = parsedQuery.allArtists.size >= 2 ||
-                multiArtistInlineRegex.containsMatchIn(title) ||
-                multiArtistInlineRegex.containsMatchIn(artist) ||
-                (canonicalMeta != null && multiArtistInlineRegex.containsMatchIn(canonicalMeta.artist))
-            if (isSyncedChoice && isDuetTrack && chosen.lines.none { it.speakerSide == 1 }) {
+                featInlineRegex.containsMatchIn(title) ||
+                looksLikeCollabArtist(artist) ||
+                looksLikeCollabArtist(bestCandArtistHint) ||
+                (canonicalMeta != null && looksLikeCollabArtist(canonicalMeta.artist))
+            if (isDuetTrack && chosen.lines.size >= 4 && chosen.lines.none { it.speakerSide == 1 }) {
                 val attributed = enrichDuetSidesFromGenius(chosen.lines, parsedQuery, canonicalMeta)
+                    ?: estimateDuetSidesFromStructure(chosen.lines, bestPlainHint)
                 if (attributed != null) {
                     chosen = chosen.copy(lines = attributed)
                 }
@@ -991,6 +1018,123 @@ class LyricsRepository(context: Context) {
         }
         if (assigned.none { it == 1 }) return null
         return lines.mapIndexed { idx, line -> line.copy(speakerSide = assigned[idx]) }
+    }
+
+    private fun estimateDuetSidesFromStructure(
+        lines: List<LyricLine>,
+        plainHint: String
+    ): List<LyricLine>? {
+        if (lines.size < 6) return null
+        val n = lines.size
+        val sectionStart = BooleanArray(n)
+        sectionStart[0] = true
+
+        // 1. Align blank-line stanza boundaries from plainLyrics if available
+        if (plainHint.isNotBlank()) {
+            val stanzas = plainHint.split(Regex("""\r?\n\s*\r?\n+"""))
+                .map { blk ->
+                    blk.lines().map { it.trim() }.filter { it.isNotBlank() && !bareBracketSectionRegex.matches(it) }
+                }
+                .filter { it.isNotEmpty() }
+            if (stanzas.size >= 2) {
+                var lCursor = 0
+                for (stIdx in stanzas.indices) {
+                    val firstLineNorm = normalizeMatch(stanzas[stIdx].first())
+                    if (firstLineNorm.length < 3) continue
+                    for (li in lCursor until n) {
+                        val ln = normalizeMatch(lines[li].text)
+                        if (ln == firstLineNorm || (ln.length >= 6 && firstLineNorm.length >= 6 && (ln.contains(firstLineNorm) || firstLineNorm.contains(ln)))) {
+                            sectionStart[li] = true
+                            lCursor = li + 1
+                            break
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Also detect vocal turn pauses (>= 3.8s between line starts) when synced
+        var linesSinceBoundary = 0
+        for (i in 0 until n) {
+            if (sectionStart[i]) {
+                linesSinceBoundary = 1
+                continue
+            }
+            val gapMs = if (i > 0 && lines[i].timeMs > 0L && lines[i - 1].timeMs >= 0L) {
+                lines[i].timeMs - lines[i - 1].timeMs
+            } else 0L
+            if ((gapMs >= 3800L && linesSinceBoundary >= 3) || gapMs >= 6200L) {
+                sectionStart[i] = true
+                linesSinceBoundary = 1
+            } else {
+                linesSinceBoundary++
+            }
+        }
+
+        // Build consolidated sections (merge tiny 1-line adlib transitions except when long)
+        val sections = mutableListOf<IntRange>()
+        var sStart = 0
+        for (i in 1 until n) {
+            if (sectionStart[i] && i - sStart >= 2) {
+                sections.add(sStart until i)
+                sStart = i
+            }
+        }
+        sections.add(sStart until n)
+
+        // Fallback split if lyrics had neither blank-line stanzas nor pauses
+        if (sections.size < 2) {
+            val mid = (n / 2).coerceIn(3, n - 3)
+            sections.clear()
+            sections.add(0 until mid)
+            sections.add(mid until n)
+        }
+
+        // Assign alternating left/right while keeping repeating chorus lines on the same side
+        val secSide = IntArray(sections.size)
+        val secLineSets = sections.map { r ->
+            r.map { normalizeMatch(lines[it].text) }.filter { it.length >= 4 }.toSet()
+        }
+        var nextSide = 0
+        for (sIdx in sections.indices) {
+            if (sIdx == 0) {
+                secSide[0] = 0
+                nextSide = 1
+                continue
+            }
+            val curSet = secLineSets[sIdx]
+            var matchedSide = -1
+            if (curSet.isNotEmpty()) {
+                for (prevIdx in 0 until sIdx) {
+                    val prevSet = secLineSets[prevIdx]
+                    if (prevSet.isEmpty()) continue
+                    val overlap = curSet.count { it in prevSet }.toDouble() / curSet.size.coerceAtLeast(1)
+                    if (overlap >= 0.45) {
+                        matchedSide = secSide[prevIdx]
+                        break
+                    }
+                }
+            }
+            if (matchedSide >= 0) {
+                secSide[sIdx] = matchedSide
+            } else {
+                secSide[sIdx] = nextSide
+                nextSide = 1 - nextSide
+            }
+        }
+
+        if (secSide.none { it == 1 } && sections.size >= 2) {
+            secSide[1] = 1
+        }
+
+        val out = lines.toMutableList()
+        sections.forEachIndexed { sIdx, range ->
+            val side = secSide[sIdx]
+            for (i in range) {
+                out[i] = out[i].copy(speakerSide = side)
+            }
+        }
+        return if (out.any { it.speakerSide == 1 }) out else null
     }
 
     private fun parseFracMs(rawFrac: String): Long {
