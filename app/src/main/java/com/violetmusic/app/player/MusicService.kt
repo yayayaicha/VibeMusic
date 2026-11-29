@@ -205,11 +205,11 @@ class MusicService : MediaSessionService() {
             .setUsage(C.USAGE_MEDIA)
             .build()
 
-        // Use shared OkHttp connection pool + index-based MP3 seeking so seeking VBR MP3s never teleports to EOF
+        // Use shared OkHttp connection pool + CBR bitrate seek map for all progressive MP3s (instant seeking anywhere 0:00..End)
         val okHttpDataSource = OkHttpDataSource.Factory(app.musicRepository.sharedHttp)
         val dataSourceFactory = DefaultDataSource.Factory(this, okHttpDataSource)
         val extractorsFactory = DefaultExtractorsFactory()
-            .setMp3ExtractorFlags(Mp3Extractor.FLAG_ENABLE_INDEX_SEEKING)
+            .setMp3ExtractorFlags(Mp3Extractor.FLAG_ENABLE_CONSTANT_BITRATE_SEEKING_ALWAYS)
         val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
 
         val loadControl = DefaultLoadControl.Builder()

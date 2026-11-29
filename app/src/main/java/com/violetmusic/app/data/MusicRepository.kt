@@ -979,14 +979,15 @@ class MusicRepository(private val context: Context) {
             val fmt = t.optJSONObject("format")
             val proto = fmt?.optString("protocol", "").orEmpty()
             val mime = fmt?.optString("mime_type", "").orEmpty()
-            val preset = t.optString("preset", "")
+            val preset = t.optString("preset", "").lowercase()
             var score = 0
-            if (preferProgressive && proto == "progressive") score += 70
-            if (preset.contains("aac_160k")) score += 50
-            if (mime.contains("opus")) score += 40
-            if (mime.contains("mp4")) score += 30
-            if (proto == "progressive") score += 20
-            if (proto == "hls") score += 10
+            // Prefer MP4/AAC HLS and progressive MP3/MP4 for exact duration & instant seeking; deprioritize Ogg/Opus HLS & ABR
+            if (preset.contains("aac_160k")) score += 160
+            else if (preset.contains("aac_96k") || (mime.contains("mp4") && proto == "hls")) score += 130
+            if (proto == "progressive") score += if (preferProgressive) 175 else 100
+            if (preset.contains("mp3") && proto == "hls") score += 45
+            if (preset.contains("abr") || mime == "audio/mpegurl") score -= 50
+            if (mime.contains("opus") && proto == "hls") score -= 80
             score
         } ?: return null
 

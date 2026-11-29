@@ -506,9 +506,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
                     val nowElapsed = android.os.SystemClock.elapsedRealtime()
                     val holdingSeek = seekTargetMs >= 0L && nowElapsed < seekHoldUntilMs &&
-                        kotlin.math.abs(pos - seekTargetMs) > 1200L
+                        kotlin.math.abs(pos - seekTargetMs) > 1500L
                     if (!holdingSeek) {
-                        if (seekTargetMs >= 0L && kotlin.math.abs(pos - seekTargetMs) <= 1200L) {
+                        if (seekTargetMs >= 0L && kotlin.math.abs(pos - seekTargetMs) <= 1500L) {
                             seekTargetMs = -1L
                         }
                         _positionMs.value = pos
@@ -518,20 +518,27 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                         val isFirstLock = lockedDurationMediaId != curTrack.id
                         val curDur = _durationMs.value
                         val metaDur = curTrack.durationMs
-                        val isProgressiveMp3 = curTrack.formatInfo.contains("MP3", ignoreCase = true)
+                        val fmt = curTrack.formatInfo
+                        val isMp3Like = fmt.contains("MP3", ignoreCase = true) ||
+                            curTrack.streamUrl?.contains(".mp3", ignoreCase = true) == true
+                        val hasReliableMeta = !curTrack.isLocal && metaDur > 15_000L
 
                         val stableDur = when {
                             isFirstLock -> {
                                 lockedDurationMediaId = curTrack.id
-                                if (isProgressiveMp3 && metaDur > 15_000L && kotlin.math.abs(dur - metaDur) <= 6_000L) {
-                                    metaDur
-                                } else {
-                                    dur
+                                when {
+                                    // Если есть точная длительность из SoundCloud/Audius API:
+                                    // для MP3 доверяем ей, а для HLS/контейнеров принимаем dur только если близок к метаданным
+                                    hasReliableMeta && isMp3Like -> metaDur
+                                    hasReliableMeta && kotlin.math.abs(dur - metaDur) > 8_000L -> metaDur
+                                    else -> dur
                                 }
                             }
-                            pos > curDur + 500L -> maxOf(dur, pos)
+                            pos > curDur + 1_000L -> maxOf(dur, pos)
                             curDur <= 5_000L -> dur
-                            !isProgressiveMp3 && kotlin.math.abs(dur - curDur) > 8_000L -> dur
+                            // Если HLS-плейлист сначала отдал неполную длину и потом сошёлся с реальной — плавно обновляем один раз
+                            hasReliableMeta && !isMp3Like && kotlin.math.abs(curDur - metaDur) > 5_000L && kotlin.math.abs(dur - metaDur) <= 5_000L -> dur
+                            !hasReliableMeta && !isMp3Like && kotlin.math.abs(dur - curDur) > 3_000L -> dur
                             else -> curDur
                         }
 
@@ -1096,13 +1103,13 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun seekTo(ms: Long) {
-        val ctrl = controller
-        val maxDur = maxOf(_durationMs.value, ctrl?.duration ?: 0L, _currentTrack.value?.durationMs ?: 0L)
-        val safeMs = if (maxDur > 2000L) ms.coerceIn(0L, maxDur - 600L) else ms.coerceAtLeast(0L)
+        val ctrl = controller ?: return
+        val maxDur = maxOf(_durationMs.value, ctrl.duration.takeIf { it > 0L && it < 3_600_000L } ?: 0L, _currentTrack.value?.durationMs ?: 0L)
+        val safeMs = if (maxDur > 2000L) ms.coerceIn(0L, maxDur - 500L) else ms.coerceAtLeast(0L)
         seekTargetMs = safeMs
-        seekHoldUntilMs = android.os.SystemClock.elapsedRealtime() + 900L
+        seekHoldUntilMs = android.os.SystemClock.elapsedRealtime() + 2200L
         _positionMs.value = safeMs
-        ctrl?.seekTo(safeMs)
+        ctrl.seekTo(safeMs)
     }
 
     fun toggleRepeatOne() {

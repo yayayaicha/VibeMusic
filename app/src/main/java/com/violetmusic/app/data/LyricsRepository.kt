@@ -18,7 +18,7 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 class LyricsRepository(context: Context) {
-    private val prefs = context.getSharedPreferences("violet_lyrics_cache_v7", Context.MODE_PRIVATE)
+    private val prefs = context.getSharedPreferences("violet_lyrics_cache_v8", Context.MODE_PRIVATE)
     private val syncPrefs = context.getSharedPreferences("violet_lyrics_sync_v2", Context.MODE_PRIVATE)
     private val client = OkHttpClient.Builder()
         .connectTimeout(6, TimeUnit.SECONDS)
@@ -1001,9 +1001,9 @@ class LyricsRepository(context: Context) {
                 return if (bestIdx >= 0) bestIdx to genEntries[bestIdx].third else null
             }
 
-            val localHit = findBest(cursor, cursor + 16) ?: findBest(0, genEntries.size)
+            val localHit = findBest(cursor, cursor + 8)
             if (localHit != null) {
-                if (localHit.first >= cursor) cursor = localHit.first + 1
+                cursor = localHit.first + 1
                 localHit.second
             } else {
                 -1 // unresolved -> propagate smoothly below
@@ -1053,7 +1053,7 @@ class LyricsRepository(context: Context) {
             }
         }
 
-        // 2. Also detect vocal turn pauses (>= 3.8s between line starts) when synced
+        // 2. Also detect real vocal turn pauses (>= 5.2s after >= 4 lines) without splitting 3-line pre-choruses early
         var linesSinceBoundary = 0
         for (i in 0 until n) {
             if (sectionStart[i]) {
@@ -1063,7 +1063,7 @@ class LyricsRepository(context: Context) {
             val gapMs = if (i > 0 && lines[i].timeMs > 0L && lines[i - 1].timeMs >= 0L) {
                 lines[i].timeMs - lines[i - 1].timeMs
             } else 0L
-            if ((gapMs >= 3800L && linesSinceBoundary >= 3) || gapMs >= 6200L) {
+            if ((gapMs >= 5200L && linesSinceBoundary >= 4) || gapMs >= 6800L) {
                 sectionStart[i] = true
                 linesSinceBoundary = 1
             } else {
@@ -1071,11 +1071,11 @@ class LyricsRepository(context: Context) {
             }
         }
 
-        // Build consolidated sections (merge tiny 1-line adlib transitions except when long)
+        // Build consolidated sections (merge 1..3 line pre-chorus/bridge transitions so turns don't flip 3 lines early)
         val sections = mutableListOf<IntRange>()
         var sStart = 0
         for (i in 1 until n) {
-            if (sectionStart[i] && i - sStart >= 2) {
+            if (sectionStart[i] && i - sStart >= 4) {
                 sections.add(sStart until i)
                 sStart = i
             }
