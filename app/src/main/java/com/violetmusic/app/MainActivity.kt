@@ -1180,7 +1180,8 @@ private fun CanvasVideoPlayer(
     isPlaying: Boolean,
     visibility: Float,
     onVideoReadyChanged: (Boolean) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    blurFraction: Float = 0f
 ) {
     if (visibility <= 0.01f) return
 
@@ -1252,6 +1253,8 @@ private fun CanvasVideoPlayer(
         animationSpec = tween(420),
         label = "canvasFadeIn"
     )
+    val clampedBlurFraction = blurFraction.coerceIn(0f, 1f)
+    val videoBlurDp = (clampedBlurFraction * 36f).dp
 
     Box(
         modifier = modifier
@@ -1275,10 +1278,12 @@ private fun CanvasVideoPlayer(
                     view.player = exoPlayer
                 }
             },
-            modifier = Modifier.fillMaxSize()
+            modifier = Modifier
+                .fillMaxSize()
+                .then(if (videoBlurDp > 0.5.dp) Modifier.blur(videoBlurDp) else Modifier)
         )
 
-        // Top & bottom gradient scrims for readability
+        // Top & bottom gradient scrims + extra soft darken when blurred behind lyrics
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -1292,6 +1297,13 @@ private fun CanvasVideoPlayer(
                     )
                 )
         )
+        if (clampedBlurFraction > 0.01f) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0xFF06040C).copy(alpha = 0.44f * clampedBlurFraction))
+            )
+        }
     }
 }
 
@@ -4290,7 +4302,8 @@ private fun FullAppPlayerScreen(
             CanvasVideoPlayer(
                 canvasClip = clip,
                 isPlaying = isPlaying,
-                visibility = (1f - pagerProgress).coerceIn(0f, 1f),
+                visibility = 1f,
+                blurFraction = pagerProgress,
                 onVideoReadyChanged = { ready -> videoFrameReady = ready }
             )
         }
