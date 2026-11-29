@@ -18,7 +18,7 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 class LyricsRepository(context: Context) {
-    private val prefs = context.getSharedPreferences("violet_lyrics_cache_v8", Context.MODE_PRIVATE)
+    private val prefs = context.getSharedPreferences("violet_lyrics_cache_v9", Context.MODE_PRIVATE)
     private val syncPrefs = context.getSharedPreferences("violet_lyrics_sync_v2", Context.MODE_PRIVATE)
     private val client = OkHttpClient.Builder()
         .connectTimeout(6, TimeUnit.SECONDS)
@@ -338,8 +338,15 @@ class LyricsRepository(context: Context) {
                     na.length >= 2 && (candArtNorm.contains(na) || na.contains(candArtNorm) || fullCandNorm.contains(na))
                 } || (overrideArtTokens.isNotEmpty() && overrideArtTokens.any { at -> candArtTokens.any { it == at || it.contains(at) } })
 
-                if (titleOverlap < 0.45 && !candNameNorm.contains(queryTitleNorm) && !queryTitleNorm.contains(candNameNorm)) {
-                    if (!artistMatchesAny || titleOverlap < 0.25) return -999
+                if (overrideArtists.isNotEmpty() && candArtNorm.isNotBlank() && !artistMatchesAny) {
+                    return -999
+                }
+
+                if (titleOverlap < 0.55 && !candNameNorm.contains(queryTitleNorm) && !queryTitleNorm.contains(candNameNorm)) {
+                    if (!artistMatchesAny || titleOverlap < 0.30) return -999
+                }
+                if (overrideArtists.isEmpty() && queryTokens.size >= 2 && titleOverlap < 0.65) {
+                    return -999
                 }
 
                 var score = 0
@@ -347,8 +354,8 @@ class LyricsRepository(context: Context) {
                 else if (queryTitleNorm.isNotBlank() && (candNameNorm.contains(queryTitleNorm) || queryTitleNorm.contains(candNameNorm))) score += 45
                 score += (titleOverlap * 45).toInt()
 
-                if (artistMatchesAny) score += 70
-                else if (overrideArtists.isNotEmpty()) score -= 28
+                if (artistMatchesAny) score += 80
+                else if (overrideArtists.isNotEmpty()) return -999
 
                 if (candArtNorm.isNotBlank() && junkUploaderRegex.containsMatchIn(candArtist)) score -= 35
 
@@ -585,15 +592,18 @@ class LyricsRepository(context: Context) {
                                     if (dt.isBlank() || da.isBlank()) continue
                                     val cTok = tokenizeMatch(dt)
                                     val ov = if (targetTokens.isEmpty()) 1.0 else targetTokens.count { t -> cTok.any { it.contains(t) || t.contains(it) } }.toDouble() / targetTokens.size
+                                    val artMatch = artist.isBlank() || normalizeMatch(da).contains(normalizeMatch(artist)) || normalizeMatch(artist).contains(normalizeMatch(da))
+                                    if (artist.isNotBlank() && !artMatch) continue
+                                    if (ov < 0.50) continue
                                     var sc = (ov * 80).toInt()
-                                    if (artist.isNotBlank() && (normalizeMatch(da).contains(normalizeMatch(artist)) || normalizeMatch(artist).contains(normalizeMatch(da)))) sc += 50
-                                    if (durationMs > 15000L && dDur > 15000L && abs(dDur - durationMs) <= 4000L) sc += 60
+                                    if (artMatch && artist.isNotBlank()) sc += 50
+                                    if (durationMs > 15000L && dDur > 15000L && abs(dDur - durationMs) <= 5000L) sc += 60
                                     if (sc > bestSc) {
                                         bestSc = sc
                                         best = CanonicalMeta(da, dt, dDur)
                                     }
                                 }
-                                if (best != null && bestSc >= 45) return@withTimeoutOrNull best
+                                if (best != null && bestSc >= 55) return@withTimeoutOrNull best
                             }
                         }
                     }
@@ -606,12 +616,20 @@ class LyricsRepository(context: Context) {
                     client.newCall(iReq).execute().use { resp ->
                         if (resp.isSuccessful) {
                             val resArr = JSONObject(resp.body?.string() ?: "{}").optJSONArray("results")
-                            val first = resArr?.optJSONObject(0)
-                            val itTitle = first?.optString("trackName", "").orEmpty()
-                            val itArtist = first?.optString("artistName", "").orEmpty()
-                            val itDur = first?.optLong("trackTimeMillis", 0L) ?: 0L
-                            if (itTitle.isNotBlank() && itArtist.isNotBlank()) {
-                                return@withTimeoutOrNull CanonicalMeta(itArtist, itTitle, itDur)
+                            if (resArr != null) {
+                                val targetTokens = tokenizeMatch(title)
+                                for (i in 0 until resArr.length()) {
+                                    val item = resArr.optJSONObject(i) ?: continue
+                                    val itTitle = item.optString("trackName", "").orEmpty()
+                                    val itArtist = item.optString("artistName", "").orEmpty()
+                                    val itDur = item.optLong("trackTimeMillis", 0L)
+                                    if (itTitle.isBlank() || itArtist.isBlank()) continue
+                                    val artMatch = artist.isBlank() || normalizeMatch(itArtist).contains(normalizeMatch(artist)) || normalizeMatch(artist).contains(normalizeMatch(itArtist))
+                                    if (!artMatch) continue
+                                    val cTok = tokenizeMatch(itTitle)
+                                    val ov = if (targetTokens.isEmpty()) 1.0 else targetTokens.count { t -> cTok.any { it.contains(t) || t.contains(it) } }.toDouble() / targetTokens.size
+                                    if (ov >= 0.50) return@withTimeoutOrNull CanonicalMeta(itArtist, itTitle, itDur)
+                                }
                             }
                         }
                     }
