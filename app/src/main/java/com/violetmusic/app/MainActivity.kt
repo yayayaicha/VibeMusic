@@ -4239,7 +4239,8 @@ private fun FullAppPlayerScreen(
         }
     }
 
-    val maxSliderMs = maxOf(durMs, track.durationMs, 1L).toFloat()
+    val displayDurMs = (if (durMs > 1000L) durMs else track.durationMs).coerceAtLeast(1L)
+    val maxSliderMs = displayDurMs.toFloat()
     val sliderValue = (if (isSeeking) dragPos else posMs.toFloat()).coerceIn(0f, maxSliderMs)
     val isLyricsMode by remember {
         derivedStateOf { pagerState.currentPage == PlayerVisualMode.LYRICS.ordinal }
@@ -4625,7 +4626,7 @@ private fun FullAppPlayerScreen(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(formatTime(if (isSeeking) dragPos.toLong() else posMs), color = VioletBlackPalette.TextSubdued, fontSize = 12.sp)
-                Text(formatTime(durMs), color = VioletBlackPalette.TextSubdued, fontSize = 12.sp)
+                Text(formatTime(displayDurMs), color = VioletBlackPalette.TextSubdued, fontSize = 12.sp)
             }
 
             Spacer(Modifier.height(12.dp))
@@ -4801,7 +4802,7 @@ private fun KaraokeLyricsView(
         derivedStateOf {
             if (!hasSynced) -1
             else {
-                val t = ((smoothPosMs * lyricSpeed).toLong() + lyricOffsetMs + (220f * lyricSpeed).toLong()).coerceAtLeast(0L)
+                val t = ((smoothPosMs * lyricSpeed).toLong() + lyricOffsetMs + (120f * lyricSpeed).toLong()).coerceAtLeast(0L)
                 lyrics.indexOfLast { it.timeMs <= t }
             }
         }

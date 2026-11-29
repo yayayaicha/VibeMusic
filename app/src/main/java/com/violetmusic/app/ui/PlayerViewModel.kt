@@ -83,6 +83,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private var lastWidgetAnimAtMs = 0L
     private var seekTargetMs = -1L
     private var seekHoldUntilMs = 0L
+    private var lockedDurationMediaId: String? = null
     private var pendingMediaItem: MediaItem? = null
 
     private val _isOffline = MutableStateFlow(!repo.isNetworkAvailable())
@@ -497,8 +498,12 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             while (true) {
                 controller?.let { ctrl ->
-                    val pos = ctrl.currentPosition.coerceAtLeast(0L)
-                    val dur = ctrl.duration.coerceAtLeast(0L)
+                    val curTrack = _currentTrack.value
+                    val mediaMatches = curTrack != null && ctrl.currentMediaItem?.mediaId == curTrack.id
+                    val pos = if (mediaMatches) ctrl.currentPosition.coerceAtLeast(0L) else 0L
+                    val rawDur = if (mediaMatches && ctrl.playbackState == Player.STATE_READY) ctrl.duration else 0L
+                    val dur = if (rawDur in 5_000L..3_600_000L) rawDur else 0L
+
                     val nowElapsed = android.os.SystemClock.elapsedRealtime()
                     val holdingSeek = seekTargetMs >= 0L && nowElapsed < seekHoldUntilMs &&
                         kotlin.math.abs(pos - seekTargetMs) > 1200L
@@ -508,32 +513,55 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                         }
                         _positionMs.value = pos
                     }
-                    if (dur > 0) {
-                        _durationMs.value = dur
-                        if (!lyricSpeedManuallyLocked && resolvedDurationForLyrics <= 15000L && dur > 15000L && lyricOriginalDurationMs > 15000L) {
-                            resolvedDurationForLyrics = dur
-                            val recomputed = lyricsRepo.estimateSpeedForDuration(
-                                actualDurationMs = dur,
-                                originalDurationMs = lyricOriginalDurationMs,
-                                tempoMode = lyricTempoMode,
-                                explicitSpeed = lyricExplicitSpeed,
-                                lastLyricTimeMs = _lyrics.value.lastOrNull()?.timeMs ?: 0L
-                            )
-                            lyricAutoSpeed = recomputed
-                            _lyricSpeed.value = recomputed
+
+                    if (curTrack != null && mediaMatches && dur > 0L) {
+                        val isFirstLock = lockedDurationMediaId != curTrack.id
+                        val curDur = _durationMs.value
+                        val metaDur = curTrack.durationMs
+                        val isProgressiveMp3 = curTrack.formatInfo.contains("MP3", ignoreCase = true)
+
+                        val stableDur = when {
+                            isFirstLock -> {
+                                lockedDurationMediaId = curTrack.id
+                                if (isProgressiveMp3 && metaDur > 15_000L && kotlin.math.abs(dur - metaDur) <= 6_000L) {
+                                    metaDur
+                                } else {
+                                    dur
+                                }
+                            }
+                            pos > curDur + 500L -> maxOf(dur, pos)
+                            curDur <= 5_000L -> dur
+                            !isProgressiveMp3 && kotlin.math.abs(dur - curDur) > 8_000L -> dur
+                            else -> curDur
+                        }
+
+                        if (stableDur > 0L && stableDur != _durationMs.value) {
+                            _durationMs.value = stableDur
+                            if (!lyricSpeedManuallyLocked && resolvedDurationForLyrics <= 15000L && stableDur > 15000L && lyricOriginalDurationMs > 15000L) {
+                                resolvedDurationForLyrics = stableDur
+                                val recomputed = lyricsRepo.estimateSpeedForDuration(
+                                    actualDurationMs = stableDur,
+                                    originalDurationMs = lyricOriginalDurationMs,
+                                    tempoMode = lyricTempoMode,
+                                    explicitSpeed = lyricExplicitSpeed,
+                                    lastLyricTimeMs = _lyrics.value.lastOrNull()?.timeMs ?: 0L
+                                )
+                                lyricAutoSpeed = recomputed
+                                _lyricSpeed.value = recomputed
+                            }
                         }
                     }
 
-                    val tr = _currentTrack.value
-                    if (tr != null && !currentTrackCompletedRecorded && dur > 20000L && pos >= (dur * 0.55).toLong()) {
+                    val activeDur = _durationMs.value
+                    if (curTrack != null && !currentTrackCompletedRecorded && activeDur > 20000L && pos >= (activeDur * 0.55).toLong()) {
                         currentTrackCompletedRecorded = true
-                        store.recordSignal(tr, 2.0)
+                        store.recordSignal(curTrack, 2.0)
                     }
 
                     val ly = _lyrics.value
                     if (ly.isNotEmpty() && ly.first().timeMs >= 0) {
                         val spd = _lyricSpeed.value
-                        val effectivePos = ((pos * spd).toLong() + _lyricOffsetMs.value + (260f * spd).toLong()).coerceAtLeast(0L)
+                        val effectivePos = ((pos * spd).toLong() + _lyricOffsetMs.value + (120f * spd).toLong()).coerceAtLeast(0L)
                         val activeIdx = ly.indexOfLast { it.timeMs <= effectivePos }
                         val activeLine = if (activeIdx >= 0) ly[activeIdx] else null
                         val active = activeLine?.text ?: ""
@@ -794,6 +822,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         val track = list[index]
         _loopA.value = null
         _loopB.value = null
+        lockedDurationMediaId = null
+        _positionMs.value = 0L
+        _durationMs.value = track.durationMs.coerceAtLeast(0L)
         lastWidgetLyric = ""
         lastPrev3WidgetLyric = ""
         lastPrev2WidgetLyric = ""
