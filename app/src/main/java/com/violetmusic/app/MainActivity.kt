@@ -4768,6 +4768,7 @@ private fun SpicyLyricsView(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun KaraokeLyricsView(
     track: Track,
@@ -4781,6 +4782,9 @@ private fun KaraokeLyricsView(
     modifier: Modifier = Modifier
 ) {
     val glass = LocalGlassTheme.current
+    val context = LocalContext.current
+    val uiPrefs = remember { context.getSharedPreferences("violet_music_prefs", android.content.Context.MODE_PRIVATE) }
+    var useSideSweep by remember { mutableStateOf(uiPrefs.getBoolean("lyrics_sweep_side", false)) }
     val listState = rememberLazyListState()
     val hasSynced = remember(lyrics) { lyrics.any { it.timeMs >= 0 } }
 
@@ -4885,21 +4889,41 @@ private fun KaraokeLyricsView(
                 )
             }
             Row(
-                horizontalArrangement = Arrangement.spacedBy(3.dp),
-                verticalAlignment = Alignment.Bottom,
-                modifier = Modifier
-                    .height(18.dp)
-                    .padding(horizontal = 4.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                listOf(0f, 1.4f, 2.8f).forEach { phase ->
-                    val frac = if (isPlaying) (0.4f + 0.55f * ((sin(eqPhase + phase) + 1f) * 0.5f)) else 0.35f
-                    Box(
-                        modifier = Modifier
-                            .width(3.dp)
-                            .fillMaxHeight(frac)
-                            .clip(RoundedCornerShape(50))
-                            .background(VioletBlackPalette.AccentSoft)
-                    )
+                Text(
+                    text = if (useSideSweep) "→ Сбоку" else "↓ Сверху",
+                    color = Color.White,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(Color(0x2EFFFFFF))
+                        .border(1.dp, Color(0x38FFFFFF), RoundedCornerShape(50))
+                        .clickable {
+                            useSideSweep = !useSideSweep
+                            uiPrefs.edit().putBoolean("lyrics_sweep_side", useSideSweep).apply()
+                        }
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    verticalAlignment = Alignment.Bottom,
+                    modifier = Modifier
+                        .height(18.dp)
+                        .padding(horizontal = 4.dp)
+                ) {
+                    listOf(0f, 1.4f, 2.8f).forEach { phase ->
+                        val frac = if (isPlaying) (0.4f + 0.55f * ((sin(eqPhase + phase) + 1f) * 0.5f)) else 0.35f
+                        Box(
+                            modifier = Modifier
+                                .width(3.dp)
+                                .fillMaxHeight(frac)
+                                .clip(RoundedCornerShape(50))
+                                .background(VioletBlackPalette.AccentSoft)
+                        )
+                    }
                 }
             }
         }
@@ -4965,6 +4989,7 @@ private fun KaraokeLyricsView(
                                     hasSynced = hasSynced,
                                     isActive = isActive,
                                     isRightSinger = isRightSinger,
+                                    useSideSweep = useSideSweep,
                                     nextLineTimeMs = nextLineTimeMs,
                                     lyricOffsetMs = lyricOffsetMs,
                                     lyricSpeed = lyricSpeed,
@@ -4979,6 +5004,7 @@ private fun KaraokeLyricsView(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun KaraokeLineContent(
     line: LyricLine,
@@ -4987,6 +5013,7 @@ private fun KaraokeLineContent(
     hasSynced: Boolean,
     isActive: Boolean,
     isRightSinger: Boolean,
+    useSideSweep: Boolean,
     nextLineTimeMs: Long,
     lyricOffsetMs: Long,
     lyricSpeed: Float,
@@ -5055,7 +5082,36 @@ private fun KaraokeLineContent(
         return
     }
 
-    // Активная строка: единое построчное проявление чёткости и белого свечения СВЕРХУ ВНИЗ
+    // Вариант 2 («Сбоку»): слева направо по словам с сохранением текущего размытия спереди и чёткости сзади
+    if (useSideSweep && line.words.isNotEmpty()) {
+        val words = line.words
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(
+                space = 6.dp,
+                alignment = if (isRightSinger) Alignment.End else Alignment.Start
+            ),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            words.forEachIndexed { wIdx, word ->
+                val nextWordStart = words.getOrNull(wIdx + 1)?.startMs
+                    ?: line.endMs.takeIf { it > word.startMs }
+                    ?: (word.startMs + 480L)
+                val wordEndMs = maxOf(nextWordStart, word.startMs + 180L)
+                KaraokeHorizontalWord(
+                    text = word.text,
+                    wordStartMs = word.startMs,
+                    wordEndMs = wordEndMs,
+                    lyricOffsetMs = lyricOffsetMs,
+                    lyricSpeed = lyricSpeed,
+                    getSmoothPosMs = getSmoothPosMs
+                )
+            }
+        }
+        return
+    }
+
+    // Активная строка («Сверху» или без слов): проявление чёткости и белого свечения
     val leadMs = (120f * lyricSpeed).toLong()
     val tNow by remember(lyricOffsetMs, lyricSpeed) {
         derivedStateOf {
@@ -5087,14 +5143,23 @@ private fun KaraokeLineContent(
             modifier = Modifier.fillMaxWidth()
         )
     } else {
-        // Широкая бархатная вертикальная волна: вся строка аккуратно «проявляется» сверху вниз
         val feather = 0.34f
         val center = linearProgress * (1f + feather) - feather * 0.5f
         val s1 = (center - feather * 0.5f).coerceIn(0.001f, 0.995f)
         val s2 = (center + feather * 0.5f).coerceIn(s1 + 0.003f, 0.999f)
+        val unblurMaskBrush = if (useSideSweep) {
+            Brush.horizontalGradient(0.0f to Color.Transparent, s1 to Color.Transparent, s2 to Color.Black, 1.0f to Color.Black)
+        } else {
+            Brush.verticalGradient(0.0f to Color.Transparent, s1 to Color.Transparent, s2 to Color.Black, 1.0f to Color.Black)
+        }
+        val sharpMaskBrush = if (useSideSweep) {
+            Brush.horizontalGradient(0.0f to Color.Black, s1 to Color.Black, s2 to Color.Transparent, 1.0f to Color.Transparent)
+        } else {
+            Brush.verticalGradient(0.0f to Color.Black, s1 to Color.Black, s2 to Color.Transparent, 1.0f to Color.Transparent)
+        }
 
         Box(modifier = Modifier.fillMaxWidth()) {
-            // Нижний слой — замазанная часть строки, исчезающая сверху вниз
+            // Нижний слой — замазанная ещё не спетая часть строки
             Text(
                 text = line.text,
                 color = Color.White.copy(alpha = 0.38f),
@@ -5107,19 +5172,11 @@ private fun KaraokeLineContent(
                     .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
                     .drawWithContent {
                         drawContent()
-                        drawRect(
-                            brush = Brush.verticalGradient(
-                                0.0f to Color.Transparent,
-                                s1 to Color.Transparent,
-                                s2 to Color.Black,
-                                1.0f to Color.Black
-                            ),
-                            blendMode = BlendMode.DstIn
-                        )
+                        drawRect(brush = unblurMaskBrush, blendMode = BlendMode.DstIn)
                     }
                     .blur(2.0.dp, edgeTreatment = BlurredEdgeTreatment.Unbounded)
             )
-            // Верхний слой — чёткий сияющий белый текст, падающий сверху вниз на всю строку
+            // Верхний слой — чёткий сияющий белый текст
             Text(
                 text = line.text,
                 color = Color.White,
@@ -5139,16 +5196,119 @@ private fun KaraokeLineContent(
                     .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
                     .drawWithContent {
                         drawContent()
-                        drawRect(
-                            brush = Brush.verticalGradient(
-                                0.0f to Color.Black,
-                                s1 to Color.Black,
-                                s2 to Color.Transparent,
-                                1.0f to Color.Transparent
-                            ),
-                            blendMode = BlendMode.DstIn
-                        )
+                        drawRect(brush = sharpMaskBrush, blendMode = BlendMode.DstIn)
                     }
+            )
+        }
+    }
+}
+
+@Composable
+private fun KaraokeHorizontalWord(
+    text: String,
+    wordStartMs: Long,
+    wordEndMs: Long,
+    lyricOffsetMs: Long,
+    lyricSpeed: Float,
+    getSmoothPosMs: () -> Long
+) {
+    val leadMs = (120f * lyricSpeed).toLong()
+    val tNow by remember(lyricOffsetMs, lyricSpeed) {
+        derivedStateOf {
+            ((getSmoothPosMs() * lyricSpeed).toLong() + lyricOffsetMs + leadMs).coerceAtLeast(0L)
+        }
+    }
+    val phaseState = when {
+        tNow < wordStartMs -> -1
+        tNow < wordEndMs -> 0
+        else -> 1
+    }
+
+    when (phaseState) {
+        -1 -> {
+            Text(
+                text = text,
+                color = Color.White.copy(alpha = 0.38f),
+                fontSize = 23.sp,
+                fontWeight = FontWeight.ExtraBold,
+                lineHeight = 30.sp,
+                modifier = Modifier.blur(2.0.dp, edgeTreatment = BlurredEdgeTreatment.Unbounded)
+            )
+        }
+        0 -> {
+            val sweep = ((tNow - wordStartMs).toFloat() / (wordEndMs - wordStartMs).coerceAtLeast(180L).toFloat()).coerceIn(0f, 1f)
+            val feather = 0.28f
+            val center = sweep * (1f + feather) - feather * 0.5f
+            val s1 = (center - feather * 0.5f).coerceIn(0.001f, 0.995f)
+            val s2 = (center + feather * 0.5f).coerceIn(s1 + 0.003f, 0.999f)
+
+            Box {
+                Text(
+                    text = text,
+                    color = Color.White.copy(alpha = 0.38f),
+                    fontSize = 23.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    lineHeight = 30.sp,
+                    modifier = Modifier
+                        .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                        .drawWithContent {
+                            drawContent()
+                            drawRect(
+                                brush = Brush.horizontalGradient(
+                                    0.0f to Color.Transparent,
+                                    s1 to Color.Transparent,
+                                    s2 to Color.Black,
+                                    1.0f to Color.Black
+                                ),
+                                blendMode = BlendMode.DstIn
+                            )
+                        }
+                        .blur(2.0.dp, edgeTreatment = BlurredEdgeTreatment.Unbounded)
+                )
+                Text(
+                    text = text,
+                    color = Color.White,
+                    fontSize = 23.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    lineHeight = 30.sp,
+                    style = TextStyle(
+                        shadow = Shadow(
+                            color = Color.White.copy(alpha = 0.28f * sweep + 0.08f),
+                            offset = Offset.Zero,
+                            blurRadius = 16f
+                        )
+                    ),
+                    modifier = Modifier
+                        .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                        .drawWithContent {
+                            drawContent()
+                            drawRect(
+                                brush = Brush.horizontalGradient(
+                                    0.0f to Color.Black,
+                                    s1 to Color.Black,
+                                    s2 to Color.Transparent,
+                                    1.0f to Color.Transparent
+                                ),
+                                blendMode = BlendMode.DstIn
+                            )
+                        }
+                )
+            }
+        }
+        else -> {
+            Text(
+                text = text,
+                color = Color.White,
+                fontSize = 23.sp,
+                fontWeight = FontWeight.ExtraBold,
+                lineHeight = 30.sp,
+                style = TextStyle(
+                    shadow = Shadow(
+                        color = Color.White.copy(alpha = 0.28f),
+                        offset = Offset.Zero,
+                        blurRadius = 16f
+                    )
+                )
             )
         }
     }
