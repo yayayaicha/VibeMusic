@@ -96,6 +96,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private var seekTargetMs = -1L
     private var seekHoldUntilMs = 0L
     private var lockedDurationMediaId: String? = null
+    private var pendingDurMediaId: String? = null
+    private var pendingDurMs: Long = 0L
+    private var pendingDurStreak: Int = 0
     private var unseekableBypassMediaId: String? = null
     private var pendingMediaItem: MediaItem? = null
 
@@ -711,26 +714,50 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                             playAtIndex(_currentIndex.value, forceFreshStream = false, bypassOffline = true, seekAfterLoadMs = pos)
                         }
 
-                        if (stableDur > 0L && stableDur != _durationMs.value) {
-                            _durationMs.value = stableDur
-                            // Длительность из плеера точнее метаданных источника, поэтому
-                            // пересчитываем авто-скорость не только когда её вообще не было,
-                            // но и когда реальная длительность разошлась с исходной >1.2с.
-                            val durationDrift = kotlin.math.abs(stableDur - resolvedDurationForLyrics)
-                            if (!lyricSpeedManuallyLocked &&
-                                stableDur > 15000L && lyricOriginalDurationMs > 15000L &&
-                                (resolvedDurationForLyrics <= 15000L || durationDrift > 1200L)
-                            ) {
-                                resolvedDurationForLyrics = stableDur
-                                val recomputed = lyricsRepo.estimateSpeedForDuration(
-                                    actualDurationMs = stableDur,
-                                    originalDurationMs = lyricOriginalDurationMs,
-                                    tempoMode = lyricTempoMode,
-                                    explicitSpeed = lyricExplicitSpeed,
-                                    lastLyricTimeMs = _lyrics.value.lastOrNull()?.timeMs ?: 0L
-                                )
-                                lyricAutoSpeed = recomputed
-                                _lyricSpeed.value = recomputed
+                        if (stableDur > 0L) {
+                            val curDur = _durationMs.value
+                            val diff = kotlin.math.abs(stableDur - curDur)
+                            // Debounce: обновляем _durationMs только если новое значение
+                            // держится стабильным несколько тиков подряд (≈500мс),
+                            // чтобы HLS-длительность не прыгала туда-сюда
+                            val shouldCommit = if (curTrack.id == pendingDurMediaId) {
+                                if (kotlin.math.abs(stableDur - pendingDurMs) <= 500L) {
+                                    pendingDurStreak++
+                                } else {
+                                    pendingDurMs = stableDur
+                                    pendingDurStreak = 0
+                                }
+                                pendingDurStreak >= 15 // ~500ms стабильности при 33ms тике
+                            } else {
+                                pendingDurMediaId = curTrack.id
+                                pendingDurMs = stableDur
+                                pendingDurStreak = 0
+                                false
+                            }
+
+                            if ((shouldCommit || diff > 30_000L || stableDur != pendingDurMs) && stableDur != curDur) {
+                                pendingDurMediaId = curTrack.id
+                                pendingDurMs = stableDur
+                                pendingDurStreak = 0
+                                _durationMs.value = stableDur
+
+                                // Пересчёт авто-скорости текста при изменении длительности
+                                val durationDrift = kotlin.math.abs(stableDur - resolvedDurationForLyrics)
+                                if (!lyricSpeedManuallyLocked &&
+                                    stableDur > 15000L && lyricOriginalDurationMs > 15000L &&
+                                    (resolvedDurationForLyrics <= 15000L || durationDrift > 1200L)
+                                ) {
+                                    resolvedDurationForLyrics = stableDur
+                                    val recomputed = lyricsRepo.estimateSpeedForDuration(
+                                        actualDurationMs = stableDur,
+                                        originalDurationMs = lyricOriginalDurationMs,
+                                        tempoMode = lyricTempoMode,
+                                        explicitSpeed = lyricExplicitSpeed,
+                                        lastLyricTimeMs = _lyrics.value.lastOrNull()?.timeMs ?: 0L
+                                    )
+                                    lyricAutoSpeed = recomputed
+                                    _lyricSpeed.value = recomputed
+                                }
                             }
                         }
                     }

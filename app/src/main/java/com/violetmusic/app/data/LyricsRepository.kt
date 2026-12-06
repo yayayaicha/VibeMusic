@@ -152,10 +152,20 @@ class LyricsRepository(context: Context) {
             .replace(Regex("""\s+(?:feat\.?|ft\.?|featuring|при\s+уч\.?)\s+""", RegexOption.IGNORE_CASE), ", ")
             .trim()
 
+        // Осторожное разбиение по тире: только если первая часть похожа на исполнителя
         val splitDash = title.split(Regex("""\s*[–—]\s*|\s+-\s+"""), limit = 2)
         if (splitDash.size == 2 && splitDash[0].length in 2..48 && splitDash[1].length >= 2) {
-            rawArtistClean = splitDash[0].trim()
-            title = splitDash[1].replace(trailingNoiseRegex, "").trim()
+            val candidateArtist = splitDash[0].trim()
+            val normCandidate = normalizeMatch(candidateArtist)
+            val normOriginal = normalizeMatch(rawArtistClean)
+            // Валидация: первая часть должна совпадать с началом оригинального исполнителя
+            // или оригинальный исполнитель должен содержать кандидата
+            if (normOriginal.startsWith(normCandidate) || normOriginal.contains(normCandidate) ||
+                normCandidate.startsWith(normOriginal)
+            ) {
+                rawArtistClean = candidateArtist
+                title = splitDash[1].replace(trailingNoiseRegex, "").trim()
+            }
         }
 
         val combinedArtistsRaw = (listOf(rawArtistClean) + extractedFeats).joinToString(", ")
@@ -284,7 +294,7 @@ class LyricsRepository(context: Context) {
                     try {
                         val encA = URLEncoder.encode(aCand, "UTF-8")
                         val encT = URLEncoder.encode(cleanTitle, "UTF-8")
-                        val durSec = durationMs / 1000L
+                        val durSec = (durationMs + 500L) / 1000L // округление вверх, а не truncation
                         val getReq = Request.Builder()
                             .url("https://lrclib.net/api/get?artist_name=$encA&track_name=$encT&duration=$durSec")
                             .header("User-Agent", "VibeMusic/4.8")
@@ -559,13 +569,23 @@ class LyricsRepository(context: Context) {
                 bestPlainLines = plainCandidates.maxByOrNull { it.size }
             }
 
-            // 6. Short-timeout NetEase fallback for synced .lrc
+            // 6. Short-timeout NetEase fallback for synced .lrc (с ретраем)
             if (bestResult == null) {
-                val netEaseRes = fetchFromNetEase(
+                var netEaseRes = fetchFromNetEase(
                     parsedQuery = parsedQuery,
                     actualDurationMs = durationMs,
                     scoreFn = { ca, ct, cd -> scoreCandidate(ca, ct, cd) }
                 )
+                // Ретрай с +2s если первый раз не удался
+                if (netEaseRes == null) {
+                    netEaseRes = withTimeoutOrNull(6000L) {
+                        fetchFromNetEase(
+                            parsedQuery = parsedQuery,
+                            actualDurationMs = durationMs,
+                            scoreFn = { ca, ct, cd -> scoreCandidate(ca, ct, cd) }
+                        )
+                    }
+                }
                 if (netEaseRes != null) {
                     val hasSynced = netEaseRes.lines.firstOrNull()?.timeMs?.let { it >= 0L } == true
                     if (hasSynced) {
@@ -693,7 +713,7 @@ class LyricsRepository(context: Context) {
         parsedQuery: ParsedTrackQuery,
         actualDurationMs: Long,
         scoreFn: (String, String, Long) -> Int
-    ): LyricsLoadResult? = withTimeoutOrNull(2200L) {
+    ): LyricsLoadResult? = withTimeoutOrNull(4000L) {
         try {
             val queries = listOfNotNull(
                 "${parsedQuery.cleanArtist} ${parsedQuery.cleanTitle}".trim().takeIf { it.isNotBlank() },
@@ -1215,10 +1235,20 @@ class LyricsRepository(context: Context) {
         return syl * 1.15f + alphaLen * 0.14f + 0.35f + punctPause
     }
 
+    companion object {
+        private const val CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000L // 7 дней
+    }
+
     private fun loadCachedResult(key: String): LyricsLoadResult? {
         val raw = prefs.getString(key, null) ?: return null
         return try {
             val root = JSONObject(raw)
+            // TTL: если кэш старше 7 дней — считаем промахом
+            val savedAt = root.optLong("savedAt", 0L)
+            if (savedAt > 0L && System.currentTimeMillis() - savedAt > CACHE_TTL_MS) {
+                prefs.edit().remove(key).apply() // чистим просрочку
+                return null
+            }
             val arr = root.getJSONArray("lines")
             val lines = (0 until arr.length()).map { i ->
                 val o = arr.getJSONObject(i)
@@ -1267,6 +1297,7 @@ class LyricsRepository(context: Context) {
             .put("speed", result.detectedSpeed.toDouble())
             .put("origDurMs", result.originalDurationMs)
             .put("tempoMode", result.tempoMode)
+            .put("savedAt", System.currentTimeMillis())
             .put("lines", arr)
 
         // Ограничиваем число кэшированных текстов: SharedPreferences держит весь XML

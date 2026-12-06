@@ -1490,7 +1490,6 @@ private fun GlassAmbientBackdrop(
 
     // Smooth continuous drifting phase (matches Spicy Lyrics live cover mesh flow).
     // Stage 3: дрейф орбов идёт только во время активного взаимодействия; в покое — статика.
-    // Perf: ограничиваем до ~20fps (50мс между кадрами), т.к. 120fps для медленных орбов избыточен.
     var flowPhase by remember { mutableFloatStateOf(0.8f) }
     val motionOn = AppMotion.active.value
     LaunchedEffect(isPlaying, karaoke, glass.enabled, motionOn) {
@@ -1499,9 +1498,8 @@ private fun GlassAmbientBackdrop(
         var lastNs = 0L
         while (true) {
             withFrameNanos { frameNs ->
-                val dt = frameNs - lastNs
-                if (lastNs != 0L && dt >= 50_000_000L /* 50ms min interval ≈ 20fps */) {
-                    val dtSec = (dt.coerceAtMost(100_000_000L)) / 1_000_000_000f
+                if (lastNs != 0L) {
+                    val dtSec = ((frameNs - lastNs).coerceAtMost(50_000_000L)) / 1_000_000_000f
                     val speed = when {
                         karaoke && isPlaying -> 0.42f
                         karaoke -> 0.14f
@@ -1509,10 +1507,8 @@ private fun GlassAmbientBackdrop(
                         else -> 0.06f
                     }
                     flowPhase = (flowPhase + dtSec * speed) % 6.2831855f
-                    lastNs = frameNs
-                } else if (lastNs == 0L) {
-                    lastNs = frameNs
                 }
+                lastNs = frameNs
             }
         }
     }
@@ -1529,11 +1525,10 @@ private fun GlassAmbientBackdrop(
         modifier = Modifier
             .fillMaxSize()
             .background(Color(0xFF050408))
+            .then(if (softBlur > 0.dp) Modifier.blur(softBlur) else Modifier) // blur НАД Canvas, а не на нём — пересчитывается только при изменении blurDp
     ) {
         Canvas(
-            modifier = Modifier
-                .fillMaxSize()
-                .then(if (softBlur > 0.dp) Modifier.blur(softBlur) else Modifier)
+            modifier = Modifier.fillMaxSize() // без blur здесь — он на родителе
         ) {
             val w = size.width
             val h = size.height
@@ -5407,16 +5402,9 @@ private fun KaraokeLyricsView(
         var lastTickPosition = latestPositionMs
         var anchorPosition = latestPositionMs
         var anchorNanos = System.nanoTime()
-        var lastFrameNanos = 0L
         smoothPosMs = anchorPosition
         while (true) {
             withFrameNanos { frameNanos ->
-                val dt = frameNanos - lastFrameNanos
-                // Perf: ограничиваем до ~30fps — для интерполяции текста
-                // суб-33мс точность незаметна, а 120fps грузит GPU/CPU без толку.
-                if (lastFrameNanos != 0L && dt < 33_000_000L /* 33ms ≈ 30fps */) return@withFrameNanos
-                lastFrameNanos = frameNanos
-
                 val reported = latestPositionMs
                 if (reported != lastTickPosition) {
                     lastTickPosition = reported
@@ -5438,12 +5426,39 @@ private fun KaraokeLyricsView(
         }
     }
 
+    // Бинарный поиск вместо indexOfLast — O(log n) вместо O(n) на 120fps
     val activeIdx by remember(lyrics, hasSynced, lyricOffsetMs, lyricSpeed, latencyLeadMs) {
+        var result = -1
         derivedStateOf {
             if (!hasSynced) -1
             else {
                 val t = ((smoothPosMs * lyricSpeed).toLong() + lyricOffsetMs + latencyLeadMs).coerceAtLeast(0L)
-                lyrics.indexOfLast { it.timeMs <= t }
+                // Бинарный поиск последней строки с timeMs <= t
+                if (lyrics.isEmpty()) -1 else {
+                    val sortedLyrics = if (result in lyrics.indices && lyrics[result].timeMs <= t) {
+                        // Оптимизация: начинаем с предыдущего индекса — позиция растёт монотонно
+                        var i = result
+                        while (i < lyrics.size && lyrics[i].timeMs <= t) i++
+                        while (i > 0 && lyrics[i - 1].timeMs > t) i--
+                        i - 1
+                    } else {
+                        var lo = 0
+                        var hi = lyrics.size - 1
+                        var idx = -1
+                        while (lo <= hi) {
+                            val mid = (lo + hi) ushr 1
+                            if (lyrics[mid].timeMs <= t) {
+                                idx = mid
+                                lo = mid + 1
+                            } else {
+                                hi = mid - 1
+                            }
+                        }
+                        idx
+                    }
+                    result = sortedLyrics
+                    sortedLyrics
+                }
             }
         }
     }
