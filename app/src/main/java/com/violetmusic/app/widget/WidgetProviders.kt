@@ -418,11 +418,26 @@ object WidgetUpdater {
         val prefs = context.getSharedPreferences("violet_widget_state", Context.MODE_PRIVATE)
         val themePrefs = context.getSharedPreferences("violet_music_store_v2", Context.MODE_PRIVATE)
         val isBlueTheme = themePrefs.getString("app_color_theme", "violet") == "blue"
-        val bgRes = if (isBlueTheme) R.drawable.widget_bg_blue else R.drawable.widget_bg_violet
-        val btnRes = if (isBlueTheme) R.drawable.widget_btn_blue else R.drawable.widget_btn_purple
-        val pillRes = if (isBlueTheme) R.drawable.widget_pill_blue else R.drawable.widget_pill_purple
-        val accentTextColor = if (isBlueTheme) 0xFF60A5FA.toInt() else 0xFFC084FC.toInt()
-        val softAccentTextColor = if (isBlueTheme) 0xFF93C5FD.toInt() else 0xFFD8B4FE.toInt()
+        val isZuluTheme = themePrefs.getString("app_color_theme", "violet") == "zulu"
+        val bgRes = if (isZuluTheme) R.drawable.widget_bg_violet
+        else if (isBlueTheme) R.drawable.widget_bg_blue
+        else R.drawable.widget_bg_violet
+        val btnRes = if (isZuluTheme) R.drawable.widget_btn_purple
+        else if (isBlueTheme) R.drawable.widget_btn_blue
+        else R.drawable.widget_btn_purple
+        val pillRes = if (isZuluTheme) R.drawable.widget_pill_purple
+        else if (isBlueTheme) R.drawable.widget_pill_blue
+        else R.drawable.widget_pill_purple
+        val accentTextColor = when {
+            isZuluTheme -> 0xFF1DB954.toInt()
+            isBlueTheme -> 0xFF60A5FA.toInt()
+            else -> 0xFFC084FC.toInt()
+        }
+        val softAccentTextColor = when {
+            isZuluTheme -> 0xFF4ADE80.toInt()
+            isBlueTheme -> 0xFF93C5FD.toInt()
+            else -> 0xFFD8B4FE.toInt()
+        }
 
         val savedArt = prefs.getString("art", "") ?: ""
         val savedLocalUri = prefs.getString("local_audio_uri", "") ?: ""

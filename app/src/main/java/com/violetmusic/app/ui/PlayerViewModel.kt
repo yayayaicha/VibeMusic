@@ -1640,7 +1640,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
             if (_currentTrack.value?.id != track.id) return@launch
 
-            val finalBmp = bmp ?: createThemedFallbackCoverBitmap(_glassSettings.value.themeId == "blue")
+            val themeId = _glassSettings.value.themeId
+            val finalBmp = bmp ?: createThemedFallbackCoverBitmap(themeId == "blue", themeId == "zulu")
             val bytes = withContext(Dispatchers.Default) {
                 val size = minOf(finalBmp.width, finalBmp.height)
                 val x = (finalBmp.width - size) / 2
@@ -1701,21 +1702,25 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         null
     }
 
-    private fun createThemedFallbackCoverBitmap(isBlue: Boolean): Bitmap {
+    private fun createThemedFallbackCoverBitmap(isBlue: Boolean, isZulu: Boolean = false): Bitmap {
         val size = 320
         val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
         val c = Canvas(bmp)
         val p = Paint(Paint.ANTI_ALIAS_FLAG)
-        val colors = if (isBlue) {
-            intArrayOf(0xFF102A5C.toInt(), 0xFF050810.toInt(), 0xFF1D4ED8.toInt())
-        } else {
-            intArrayOf(0xFF2B1350.toInt(), 0xFF0B0B10.toInt(), 0xFF7C3AED.toInt())
+        val colors = when {
+            isZulu -> intArrayOf(0xFF123B22.toInt(), 0xFF000000.toInt(), 0xFF1DB954.toInt())
+            isBlue -> intArrayOf(0xFF102A5C.toInt(), 0xFF050810.toInt(), 0xFF1D4ED8.toInt())
+            else -> intArrayOf(0xFF2B1350.toInt(), 0xFF0B0B10.toInt(), 0xFF7C3AED.toInt())
         }
         p.shader = LinearGradient(0f, 0f, size.toFloat(), size.toFloat(), colors, null, Shader.TileMode.CLAMP)
         c.drawRect(0f, 0f, size.toFloat(), size.toFloat(), p)
 
         p.shader = null
-        p.color = if (isBlue) 0xFF60A5FA.toInt() else 0xFFC084FC.toInt()
+        p.color = when {
+            isZulu -> 0xFF1ED760.toInt()
+            isBlue -> 0xFF60A5FA.toInt()
+            else -> 0xFFC084FC.toInt()
+        }
         p.strokeWidth = 14f
         p.strokeCap = Paint.Cap.ROUND
         p.style = Paint.Style.STROKE
