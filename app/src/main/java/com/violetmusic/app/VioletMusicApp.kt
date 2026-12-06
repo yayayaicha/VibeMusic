@@ -8,6 +8,7 @@ import com.violetmusic.app.data.MusicRepository
 import com.violetmusic.app.data.OkHttpDownloader
 import com.violetmusic.app.data.ProfileAndPlaylistStore
 import com.violetmusic.app.data.RecommendationEngine
+import com.violetmusic.app.data.SyncManager
 import com.violetmusic.app.data.TrackDownloader
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -32,6 +33,8 @@ class VioletMusicApp : Application() {
         private set
     lateinit var authRepository: AuthRepository
         private set
+    lateinit var syncManager: SyncManager
+        private set
 
     override fun onCreate() {
         super.onCreate()
@@ -43,6 +46,7 @@ class VioletMusicApp : Application() {
         recommendationEngine = RecommendationEngine(musicRepository, store)
         trackDownloader = TrackDownloader(this, musicRepository.sharedHttp, musicRepository)
         authRepository = AuthRepository(this)
+        syncManager = SyncManager(this, store, AuthRepository.BASE_URL)
 
         appScope.launch {
             musicRepository.preWarmConnections()

@@ -15,6 +15,7 @@ data class AuthUser(
     val id: Long,
     val email: String,
     val username: String,
+    val phone: String = "",
     val createdAt: String = ""
 )
 
@@ -54,6 +55,8 @@ class AuthRepository(context: Context) {
     val isLoggedIn: Boolean
         get() = !prefs.getString("auth_token", null).isNullOrBlank()
 
+    fun getToken(): String? = prefs.getString("auth_token", null)
+
     /**
      * Определяет рабочий адрес auth-сервера. Основной — BASE_URL (vibemusic.com).
      * Если на нём отвечает не наш сервис (например, домен ещё смотрит на старый
@@ -88,11 +91,12 @@ class AuthRepository(context: Context) {
             return prefs.getString("auth_user_json", null)?.let { parseUserJson(it) }
         }
 
-    suspend fun register(email: String, password: String, username: String): Result<AuthUser> =
+    suspend fun register(email: String, password: String, username: String, phone: String = ""): Result<AuthUser> =
         authPost("register", JSONObject()
             .put("email", email.trim())
             .put("password", password)
             .put("username", username.trim())
+            .put("phone", phone.trim())
             .toString())
 
     suspend fun login(email: String, password: String): Result<AuthUser> =
@@ -215,6 +219,7 @@ class AuthRepository(context: Context) {
                 .put("id", user.id)
                 .put("email", user.email)
                 .put("username", user.username)
+                .put("phone", user.phone)
                 .put("createdAt", user.createdAt)
                 .toString())
             .apply()
@@ -227,6 +232,7 @@ class AuthRepository(context: Context) {
         id = obj.optLong("id", 0L),
         email = obj.optString("email", ""),
         username = obj.optString("username", ""),
+        phone = obj.optString("phone", ""),
         createdAt = obj.optString("createdAt", "")
     )
 }

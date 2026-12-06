@@ -3141,6 +3141,7 @@ private fun ProfileLoginDialog(
     var scInput by remember { mutableStateOf("") }
     var emailInput by remember { mutableStateOf("") }
     var passwordInput by remember { mutableStateOf("") }
+    var phoneInput by remember { mutableStateOf("") }
     var authRegisterMode by remember { mutableStateOf(false) }
 
     AlertDialog(
@@ -3177,6 +3178,14 @@ private fun ProfileLoginDialog(
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold
                             )
+                            val authPhone = authUser?.phone?.takeIf { it.isNotBlank() }
+                            if (authPhone != null) {
+                                Text(
+                                    "Телефон: $authPhone",
+                                    color = VioletBlackPalette.TextSubdued,
+                                    fontSize = 10.sp
+                                )
+                            }
                             Text(
                                 "Выполнен вход • сессия восстанавливается автоматически",
                                 color = VioletBlackPalette.TextSubdued,
@@ -3221,7 +3230,7 @@ private fun ProfileLoginDialog(
                         singleLine = true,
                         enabled = !isAuthBusy && !isLoggingIn,
                         visualTransformation = PasswordVisualTransformation(),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Next),
                         colors = violetFieldColors(),
                         leadingIcon = {
                             Icon(
@@ -3234,6 +3243,32 @@ private fun ProfileLoginDialog(
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier.fillMaxWidth()
                     )
+                    // Номер телефона (опционально, только при регистрации)
+                    if (authRegisterMode) {
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedTextField(
+                            value = phoneInput,
+                            onValueChange = { phoneInput = it },
+                            label = { Text("Номер телефона (необязательно, для безопасности)") },
+                            singleLine = true,
+                            enabled = !isAuthBusy && !isLoggingIn,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone, imeAction = ImeAction.Done),
+                            colors = violetFieldColors(),
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.Phone,
+                                    contentDescription = null,
+                                    tint = VioletBlackPalette.AccentSoft,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            },
+                            supportingText = {
+                                Text("Только для восстановления доступа", color = VioletBlackPalette.TextSubdued, fontSize = 9.sp)
+                            },
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
                     Spacer(Modifier.height(4.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -3256,7 +3291,8 @@ private fun ProfileLoginDialog(
                                     vm.registerAccount(
                                         emailInput,
                                         passwordInput,
-                                        emailInput.substringBefore("@").ifBlank { "Слушатель" }
+                                        emailInput.substringBefore("@").ifBlank { "Слушатель" },
+                                        phoneInput
                                     ) { onDismiss() }
                                 } else {
                                     vm.loginAccount(emailInput, passwordInput) { onDismiss() }

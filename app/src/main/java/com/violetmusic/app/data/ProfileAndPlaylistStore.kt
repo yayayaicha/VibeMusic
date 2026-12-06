@@ -167,7 +167,7 @@ class ProfileAndPlaylistStore(context: Context) {
         }
     }
 
-    private fun savePlaylists(playlists: List<UserPlaylist>, profileId: String = getActiveProfile().id) {
+    fun savePlaylists(playlists: List<UserPlaylist>, profileId: String = getActiveProfile().id) {
         val arr = JSONArray()
         playlists.forEach { pl ->
             arr.put(

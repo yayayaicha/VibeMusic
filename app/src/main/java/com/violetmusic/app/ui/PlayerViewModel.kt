@@ -269,22 +269,27 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             // Гарантируем, что для аккаунта существует локальный профиль (избранное, плейлисты)
             if (store.getProfiles().none { it.displayName.equals(restored.username, ignoreCase = true) }) {
                 store.createOrLoginProfile(restored.username)
-                reloadProfileData()
             }
+            // Синхронизация данных при восстановлении сессии
+            app.syncManager.syncAll(authRepo.getToken() ?: return@launch)
+            reloadProfileData()
         }
     }
 
-    /** Регистрация нового аккаунта на сервере (email + пароль). */
-    fun registerAccount(email: String, password: String, username: String, onDone: () -> Unit) {
+    /** Регистрация нового аккаунта на сервере (email + пароль + опционально телефон). */
+    fun registerAccount(email: String, password: String, username: String, phone: String = "", onDone: () -> Unit) {
         viewModelScope.launch {
             _isAuthBusy.value = true
             _errorMsg.value = null
-            val result = authRepo.register(email, password, username)
+            val result = authRepo.register(email, password, username, phone)
             result.onSuccess { user ->
                 _authUser.value = user
                 store.createOrLoginProfile(user.username)
                 reloadProfileData()
-                _infoBanner.value = "Аккаунт создан: ${user.email}"
+                // Загружаем локальное избранное/плейлисты на сервер
+                app.syncManager.syncAll(authRepo.getToken() ?: return@launch)
+                val msg = if (user.phone.isNotBlank()) "Аккаунт создан: ${user.email} • номер добавлен" else "Аккаунт создан: ${user.email}"
+                _infoBanner.value = msg
                 onDone()
             }.onFailure { e ->
                 _errorMsg.value = e.message ?: "Не удалось создать аккаунт"
@@ -303,7 +308,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 _authUser.value = user
                 store.createOrLoginProfile(user.username)
                 reloadProfileData()
-                _infoBanner.value = "С возвращением, ${user.username}!"
+                // Синхронизация данных с сервера
+                app.syncManager.syncAll(authRepo.getToken() ?: return@launch)
+                reloadProfileData()
+                _infoBanner.value = "С возвращением, ${user.username}! Данные синхронизированы"
                 onDone()
             }.onFailure { e ->
                 _errorMsg.value = e.message ?: "Не удалось войти"

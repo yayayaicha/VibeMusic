@@ -57,6 +57,7 @@ db.exec(`
     email         TEXT    NOT NULL UNIQUE,
     username      TEXT    NOT NULL,
     password_hash TEXT    NOT NULL,
+    phone         TEXT    NOT NULL DEFAULT '',
     created_at    TEXT    NOT NULL DEFAULT (datetime('now'))
   );
   CREATE INDEX IF NOT EXISTS idx_users_email_lower ON users(email);
@@ -64,15 +65,26 @@ db.exec(`
 
 const stmtFindUser = db.prepare('SELECT * FROM users WHERE email = ?');
 const stmtInsertUser = db.prepare(
-  'INSERT INTO users (email, username, password_hash) VALUES (?, ?, ?)'
+  'INSERT INTO users (email, username, password_hash, phone) VALUES (?, ?, ?, ?)'
 );
-const stmtUserById = db.prepare('SELECT id, email, username, created_at FROM users WHERE id = ?');
+const stmtUserById = db.prepare('SELECT id, email, username, phone, created_at FROM users WHERE id = ?');
+
+// ---таблицы синхронизации данных---
+db.exec(`
+  CREATE TABLE IF NOT EXISTS sync_data (
+    user_id    INTEGER NOT NULL,
+    key        TEXT    NOT NULL,
+    value      TEXT    NOT NULL DEFAULT '{}',
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (user_id, key)
+  );
+`);
 
 // ---утилиты---
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
 function publicUser(row) {
-  return { id: row.id, email: row.email, username: row.username, createdAt: row.created_at };
+  return { id: row.id, email: row.email, username: row.username, phone: row.phone || '', createdAt: row.created_at };
 }
 
 function signToken(user) {
@@ -136,7 +148,7 @@ function authMiddleware(req, res, next) {
 app.get('/api/health', (_req, res) => res.json({ ok: true, service: 'vibemusic-auth' }));
 
 app.post('/api/auth/register', rateLimit, (req, res) => {
-  const { email, password, username } = req.body || {};
+  const { email, password, username, phone } = req.body || {};
   if (typeof email !== 'string' || !EMAIL_RE.test(email.trim())) {
     return sendError(res, 400, 'Укажите корректный email.');
   }
@@ -153,8 +165,13 @@ app.post('/api/auth/register', rateLimit, (req, res) => {
     return sendError(res, 409, 'Пользователь с таким email уже зарегистрирован.');
   }
 
+  // Нормализуем номер телефона: убираем всё кроме цифр и +
+  const phoneStr = typeof phone === 'string'
+    ? phone.trim().replace(/[^+\d]/g, '').slice(0, 20)
+    : '';
+
   const hash = bcrypt.hashSync(password, BCRYPT_ROUNDS);
-  const info = stmtInsertUser.run(normalizedEmail, displayName, hash);
+  const info = stmtInsertUser.run(normalizedEmail, displayName, hash, phoneStr);
   const row = stmtUserById.get(Number(info.lastInsertRowid));
   res.status(201).json({ token: signToken(row), user: publicUser(row) });
 });
@@ -175,6 +192,33 @@ app.post('/api/auth/login', rateLimit, (req, res) => {
 
 app.get('/api/auth/me', authMiddleware, (req, res) => {
   res.json({ user: publicUser(req.user) });
+});
+
+// ---синхронизация данных (избранное, плейлисты, настройки)---
+app.post('/api/sync/push', authMiddleware, (req, res) => {
+  const userId = Number(req.user.id);
+  const { items } = req.body || {};
+  if (!Array.isArray(items)) return sendError(res, 400, 'Ожидается массив items.');
+  const now = Date.now();
+  const stmtUpsert = db.prepare(
+    'INSERT OR REPLACE INTO sync_data (user_id, key, value, updated_at) VALUES (?, ?, ?, ?)'
+  );
+  for (const item of items) {
+    if (typeof item.key !== 'string' || !item.key) continue;
+    const val = typeof item.value === 'string' ? item.value : JSON.stringify(item.value ?? {});
+    stmtUpsert.run(userId, item.key, val, now);
+  }
+  res.json({ ok: true, syncedAt: now });
+});
+
+app.get('/api/sync/pull', authMiddleware, (req, res) => {
+  const userId = Number(req.user.id);
+  const rows = db.prepare('SELECT key, value, updated_at FROM sync_data WHERE user_id = ?').all(userId);
+  const items = {};
+  for (const r of rows) {
+    items[r.key] = { value: r.value, updatedAt: Number(r.updated_at) };
+  }
+  res.json({ items });
 });
 
 // 404 и обработчик ошибок
