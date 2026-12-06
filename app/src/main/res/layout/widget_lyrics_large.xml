@@ -47,17 +47,19 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:ellipsize="end"
+                    android:fontFamily="sans-serif-black"
+                    android:letterSpacing="-0.01"
                     android:maxLines="1"
                     android:text="VibeMusic"
                     android:textColor="#FFFFFF"
-                    android:textSize="15sp"
-                    android:textStyle="bold" />
+                    android:textSize="15sp" />
 
                 <TextView
                     android:id="@+id/widget_lyrics_large_artist"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:ellipsize="end"
+                    android:fontFamily="sans-serif-medium"
                     android:maxLines="1"
                     android:text="Прозрачный текст (4×3)"
                     android:textColor="#D8B4FE"

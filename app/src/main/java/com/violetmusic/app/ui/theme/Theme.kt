@@ -11,7 +11,8 @@ import androidx.compose.ui.graphics.Color
 
 enum class AppColorTheme(val id: String, val label: String) {
     VIOLET("violet", "Чёрно-фиолетовая"),
-    BLACK_BLUE("blue", "Чёрно-синяя");
+    BLACK_BLUE("blue", "Чёрно-синяя"),
+    ZULU("zulu", "Зулу (чёрная)");
 
     companion object {
         fun fromId(id: String?): AppColorTheme =
@@ -115,6 +116,38 @@ val BlueObsidianPalette = VibePalette(
 
 val LocalAppPalette = compositionLocalOf { VioletObsidianPalette }
 
+// Зулу: зелёно-чёрная тема в духе Spotify — чистый чёрный фон, фирменный зелёный акцент.
+val ZuluPalette = VibePalette(
+    textPrimary = Color(0xFFF2FFF5),
+    textSubdued = Color(0xFF93A39A),
+    bgMain = Color(0xFF000000),
+    bgElevated = Color(0xFF0E1510),
+    bgSidebar = Color(0xFF000000),
+    bgPlayer = Color(0xFF000000),
+    bgCard = Color(0xFF091009),
+    highlight = Color(0xFF14231A),
+    highlightElevated = Color(0xFF1C3226),
+    accentPrimary = Color(0xFF1DB954),
+    accentActive = Color(0xFF1ED760),
+    accentProgress = Color(0xFF1DB954),
+    accentSoft = Color(0xFF4ADE80),
+    progressTrack = Color(0xFF18251C),
+    errorColor = Color(0xFFE05263),
+    glassBase = Color(0xFF0E1510),
+    glassBaseAlt = Color(0xFF0A120C),
+    bannerBg = Color(0xF20E2416),
+    deepCardStart = Color(0xFF123B22),
+    deepCardEnd = Color(0xFF071008),
+    dockBase = Color(0xFF050A06),
+    shimmerA = Color(0xFF12833F),
+    shimmerB = Color(0xFF1DB954),
+    shimmerC = Color(0xFF1ED760),
+    shimmerD = Color(0xFF57E389),
+    ambient1 = Color(0xFF15803D),
+    ambient2 = Color(0xFF065F46),
+    ambient3 = Color(0xFF16A34A)
+)
+
 data class GlassThemeSettings(
     val enabled: Boolean = true,
     val transparency: Float = 0.45f,
@@ -122,9 +155,12 @@ data class GlassThemeSettings(
     val themeId: String = AppColorTheme.VIOLET.id
 ) {
     private val isBlue: Boolean get() = themeId == AppColorTheme.BLACK_BLUE.id
+    private val isZulu: Boolean get() = themeId == AppColorTheme.ZULU.id
 
     fun cardColor(
-        base: Color = if (isBlue) BlueObsidianPalette.glassBaseAlt else VioletObsidianPalette.glassBaseAlt,
+        base: Color = if (isZulu) ZuluPalette.glassBaseAlt
+        else if (isBlue) BlueObsidianPalette.glassBaseAlt
+        else VioletObsidianPalette.glassBaseAlt,
         minAlpha: Float = 0.24f
     ): Color {
         if (!enabled) return base
@@ -133,7 +169,9 @@ data class GlassThemeSettings(
     }
 
     fun dockColor(): Color {
-        val base = if (isBlue) BlueObsidianPalette.dockBase else VioletObsidianPalette.dockBase
+        val base = if (isZulu) ZuluPalette.dockBase
+        else if (isBlue) BlueObsidianPalette.dockBase
+        else VioletObsidianPalette.dockBase
         if (!enabled) return base.copy(alpha = 0.95f)
         val alpha = (1f - transparency * 0.65f).coerceIn(0.32f, 0.95f)
         return base.copy(alpha = alpha)
@@ -194,10 +232,10 @@ fun VioletMusicTheme(
     glassSettings: GlassThemeSettings = GlassThemeSettings(),
     content: @Composable () -> Unit
 ) {
-    val palette = if (glassSettings.themeId == AppColorTheme.BLACK_BLUE.id) {
-        BlueObsidianPalette
-    } else {
-        VioletObsidianPalette
+    val palette = when (glassSettings.themeId) {
+        AppColorTheme.BLACK_BLUE.id -> BlueObsidianPalette
+        AppColorTheme.ZULU.id -> ZuluPalette
+        else -> VioletObsidianPalette
     }
     val scheme = darkColorScheme(
         primary = palette.accentPrimary,

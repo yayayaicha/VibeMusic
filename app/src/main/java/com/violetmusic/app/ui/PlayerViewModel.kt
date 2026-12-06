@@ -29,6 +29,8 @@ import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.violetmusic.app.VioletMusicApp
+import com.violetmusic.app.data.AuthUser
+import com.violetmusic.app.model.AudioQuality
 import com.violetmusic.app.model.EqBandState
 import com.violetmusic.app.model.EqPreset
 import com.violetmusic.app.model.LyricLine
@@ -59,8 +61,17 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     val audioEngine = app.audioEngine
 
     private var controller: MediaController? = null
+
+    @Volatile
+    private var viewModelCleared = false
     private var searchJob: Job? = null
+
+    /** Счётчик запусков поиска: отменённый старый job не должен гасить индикатор нового. */
+    private var searchSeqCounter = 0
     private var playJob: Job? = null
+
+    /** Счётчик запусков playJob: защищает от гонок отменённых jobs (старый не должен гасить индикатор нового). */
+    private var playSeqCounter = 0
     private var lyricsJob: Job? = null
     private var recJob: Job? = null
     private var prefetchJob: Job? = null
@@ -94,7 +105,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private val _showWidgetPicker = MutableStateFlow(store.consumeWidgetPromptOnLaunch())
     val showWidgetPicker: StateFlow<Boolean> = _showWidgetPicker.asStateFlow()
 
-    private val _downloadedTracks = MutableStateFlow(loadValidDownloadedTracks())
+    // Инициализация без блокирующего дискового скана: пустой список,
+    // фактическая проверка читаемости вынесена в refreshOfflineAndOnlineState (IO-поток)
+    private val _downloadedTracks = MutableStateFlow<List<Track>>(emptyList())
     val downloadedTracks: StateFlow<List<Track>> = _downloadedTracks.asStateFlow()
 
     private val _activeProfile = MutableStateFlow(store.getActiveProfile())
@@ -159,6 +172,17 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private val _isLoggingIn = MutableStateFlow(false)
     val isLoggingIn: StateFlow<Boolean> = _isLoggingIn.asStateFlow()
 
+    private val authRepo = app.authRepository
+
+    private val _authUser = MutableStateFlow(authRepo.currentUser)
+    val authUser: StateFlow<AuthUser?> = _authUser.asStateFlow()
+
+    private val _isAuthBusy = MutableStateFlow(false)
+    val isAuthBusy: StateFlow<Boolean> = _isAuthBusy.asStateFlow()
+
+    private val _audioQuality = MutableStateFlow(store.getAudioQuality())
+    val audioQuality: StateFlow<AudioQuality> = _audioQuality.asStateFlow()
+
     private val _infoBanner = MutableStateFlow<String?>(null)
     val infoBanner: StateFlow<String?> = _infoBanner.asStateFlow()
 
@@ -173,6 +197,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     private val _lyricSpeed = MutableStateFlow(1.0f)
     val lyricSpeed: StateFlow<Float> = _lyricSpeed.asStateFlow()
+
+    /** true — скорость текста подобрана автоматически (а не зафиксирована вручную). */
+    private val _lyricSpeedIsAuto = MutableStateFlow(true)
+    val lyricSpeedIsAuto: StateFlow<Boolean> = _lyricSpeedIsAuto.asStateFlow()
 
     private var lyricOriginalDurationMs: Long = 0L
     private var lyricTempoMode: Int = 0
@@ -230,6 +258,73 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         observeWidgetCommands()
         observeAutoDismissBanners()
         refreshOfflineAndOnlineState()
+        restoreAuthSession()
+    }
+
+    /** Восстановление сохранённой сессии аккаунта при запуске приложения. */
+    private fun restoreAuthSession() {
+        viewModelScope.launch {
+            val restored = authRepo.restoreSession() ?: return@launch
+            _authUser.value = restored
+            // Гарантируем, что для аккаунта существует локальный профиль (избранное, плейлисты)
+            if (store.getProfiles().none { it.displayName.equals(restored.username, ignoreCase = true) }) {
+                store.createOrLoginProfile(restored.username)
+                reloadProfileData()
+            }
+        }
+    }
+
+    /** Регистрация нового аккаунта на сервере (email + пароль). */
+    fun registerAccount(email: String, password: String, username: String, onDone: () -> Unit) {
+        viewModelScope.launch {
+            _isAuthBusy.value = true
+            _errorMsg.value = null
+            val result = authRepo.register(email, password, username)
+            result.onSuccess { user ->
+                _authUser.value = user
+                store.createOrLoginProfile(user.username)
+                reloadProfileData()
+                _infoBanner.value = "Аккаунт создан: ${user.email}"
+                onDone()
+            }.onFailure { e ->
+                _errorMsg.value = e.message ?: "Не удалось создать аккаунт"
+            }
+            _isAuthBusy.value = false
+        }
+    }
+
+    /** Вход в существующий аккаунт (email + пароль). */
+    fun loginAccount(email: String, password: String, onDone: () -> Unit) {
+        viewModelScope.launch {
+            _isAuthBusy.value = true
+            _errorMsg.value = null
+            val result = authRepo.login(email, password)
+            result.onSuccess { user ->
+                _authUser.value = user
+                store.createOrLoginProfile(user.username)
+                reloadProfileData()
+                _infoBanner.value = "С возвращением, ${user.username}!"
+                onDone()
+            }.onFailure { e ->
+                _errorMsg.value = e.message ?: "Не удалось войти"
+            }
+            _isAuthBusy.value = false
+        }
+    }
+
+    /** Выход из аккаунта: токен удаляется, возвращаемся к локальным профилям. */
+    fun logoutAccount() {
+        authRepo.logout()
+        _authUser.value = null
+        _infoBanner.value = "Выход из аккаунта выполнен"
+    }
+
+    /** Выбор качества аудио в настройках; кэш стримов сбрасывается. */
+    fun setAudioQuality(quality: AudioQuality) {
+        store.setAudioQuality(quality)
+        _audioQuality.value = quality
+        repo.clearStreamCache()
+        _infoBanner.value = "Качество аудио: ${quality.label}"
     }
 
     private fun observeAutoDismissBanners() {
@@ -264,9 +359,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             val offline = !repo.isNetworkAvailable()
             _isOffline.value = offline
-            val locals = repo.loadLocalTracks()
+            val locals = withContext(Dispatchers.IO) { repo.loadLocalTracks() }
             _localTracks.value = locals
-            val dls = loadValidDownloadedTracks()
+            // Проверка читаемости content-URI — дисковый I/O: только на IO-потоке (анти-ANR)
+            val dls = withContext(Dispatchers.IO) { loadValidDownloadedTracks() }
             _downloadedTracks.value = dls
 
             if (offline) {
@@ -293,21 +389,49 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         track.isLocal || repo.isUriReadable(track.downloadedUri)
 
     private fun observeWidgetCommands() {
-        viewModelScope.launch {
-            WidgetActions.commandFlow.collect { cmd ->
-                when (cmd) {
-                    WidgetActions.ACTION_TOGGLE_PLAY -> togglePlayPause()
-                    WidgetActions.ACTION_NEXT -> skipNext()
-                    WidgetActions.ACTION_PREV -> skipPrevious()
-                    WidgetActions.ACTION_PLAY_WAVE -> playSmartWave()
-                    WidgetActions.ACTION_TOGGLE_EQ -> {
-                        _eqEnabled.value = audioEngine.eqEnabled
-                    }
-                    WidgetActions.ACTION_WIDGET_PINNED -> {
-                        pushWidgetSnapshot()
-                        _infoBanner.value = "Виджет VibeMusic добавлен на рабочий стол!"
-                    }
+        // Регистрируемся как UI-обработчик команд виджета/уведомления.
+        // Раньше это был collect в viewModelScope: с уходом Activity подписка
+        // исчезала и кнопки ▶/⏸/⏭/⏮ на виджетах и в шторке умирали.
+        WidgetActions.uiHandler = ::onWidgetCommand
+    }
+
+    /** Снимок очереди для headless-кнопок next/prev, когда UI мёртв. */
+    private fun updateQueueSnapshot() {
+        try {
+            val items = _queue.value.mapNotNull { t ->
+                val url = t.streamUrl?.takeIf { it.isNotBlank() && !it.startsWith("scsearch://") }
+                    ?: t.downloadedUri?.takeIf { it.isNotBlank() && (it.startsWith("content") || it.startsWith("file")) }
+                url?.let { u ->
+                    MediaItem.Builder()
+                        .setUri(u)
+                        .setMediaId(t.id)
+                        .setMediaMetadata(
+                            MediaMetadata.Builder()
+                                .setTitle(t.title)
+                                .setArtist(t.artist)
+                                .apply { t.artworkUrl?.let { setArtworkUri(Uri.parse(it)) } }
+                                .build()
+                        )
+                        .build()
                 }
+            }
+            WidgetActions.queueSnapshot = items
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun onWidgetCommand(cmd: String) {
+        when (cmd) {
+            WidgetActions.ACTION_TOGGLE_PLAY -> togglePlayPause()
+            WidgetActions.ACTION_NEXT -> skipNext()
+            WidgetActions.ACTION_PREV -> skipPrevious()
+            WidgetActions.ACTION_PLAY_WAVE -> playSmartWave()
+            WidgetActions.ACTION_TOGGLE_EQ -> {
+                _eqEnabled.value = audioEngine.eqEnabled
+            }
+            WidgetActions.ACTION_WIDGET_PINNED -> {
+                pushWidgetSnapshot()
+                _infoBanner.value = "Виджет VibeMusic добавлен на рабочий стол!"
             }
         }
     }
@@ -402,8 +526,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     fun refreshLocalTracks() {
         viewModelScope.launch {
-            _localTracks.value = repo.loadLocalTracks()
-            _downloadedTracks.value = loadValidDownloadedTracks()
+            _localTracks.value = withContext(Dispatchers.IO) { repo.loadLocalTracks() }
+            _downloadedTracks.value = withContext(Dispatchers.IO) { loadValidDownloadedTracks() }
         }
     }
 
@@ -430,7 +554,19 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
         viewModelScope.launch {
             val hydrated = repo.hydrateCovers(tracks)
-            _playlists.value = store.updatePlaylistTracks(playlist.id, hydrated)
+            // Merge вместо слепой записи: если пока грузились обложки пользователь
+            // удалил/добавил трек — слепой снимок перезаписал бы его изменения
+            val coversById = hydrated.mapNotNull { t ->
+                t.artworkUrl?.takeIf { it.isNotBlank() }?.let { t.id to it }
+            }.toMap()
+            val current = store.getPlaylists().firstOrNull { it.id == playlist.id } ?: return@launch
+            val merged = current.tracks.map { t ->
+                val cover = coversById[t.id]
+                if (cover != null && t.artworkUrl != cover) t.copy(artworkUrl = cover) else t
+            }
+            if (merged != current.tracks) {
+                _playlists.value = store.updatePlaylistTracks(playlist.id, merged)
+            }
         }
     }
 
@@ -440,6 +576,15 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         future.addListener({
             try {
                 val ctrl = future.get()
+                // Гонка с onCleared: если ViewModel уже очищена — контроллер
+                // никогда бы не освободился (утечка MediaSession). Освобождаем сразу.
+                if (viewModelCleared) {
+                    try {
+                        ctrl.release()
+                    } catch (_: Throwable) {
+                    }
+                    return@addListener
+                }
                 controller = ctrl
                 pendingMediaItem?.let { item ->
                     pendingMediaItem = null
@@ -536,11 +681,16 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                                     else -> dur
                                 }
                             }
-                            pos > curDur + 1_000L -> maxOf(dur, pos)
+                            // Позиция ушла за текущую длительность — значит лок был занижен.
+                            // Принимаем только больший dur (раньше maxOf(dur, pos) давал
+                            // «бесконечный рост» длительности на неготовых потоках)
+                            pos > curDur + 1_000L -> if (dur > curDur) dur else curDur
                             curDur <= 5_000L -> dur
                             // Если HLS-плейлист сначала отдал неполную длину и потом сошёлся с реальной — плавно обновляем один раз
                             hasReliableMeta && !isMp3Like && kotlin.math.abs(curDur - metaDur) > 5_000L && kotlin.math.abs(dur - metaDur) <= 5_000L -> dur
-                            !hasReliableMeta && !isMp3Like && kotlin.math.abs(dur - curDur) > 3_000L -> dur
+                            // Без метаданных принимаем только рост (>3с): осцилляции HLS-плейлистов
+                            // вниз больше не дёргают прогресс-бар туда-сюда
+                            !hasReliableMeta && !isMp3Like && dur > curDur + 3_000L -> dur
                             else -> curDur
                         }
 
@@ -555,7 +705,14 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
                         if (stableDur > 0L && stableDur != _durationMs.value) {
                             _durationMs.value = stableDur
-                            if (!lyricSpeedManuallyLocked && resolvedDurationForLyrics <= 15000L && stableDur > 15000L && lyricOriginalDurationMs > 15000L) {
+                            // Длительность из плеера точнее метаданных источника, поэтому
+                            // пересчитываем авто-скорость не только когда её вообще не было,
+                            // но и когда реальная длительность разошлась с исходной >1.2с.
+                            val durationDrift = kotlin.math.abs(stableDur - resolvedDurationForLyrics)
+                            if (!lyricSpeedManuallyLocked &&
+                                stableDur > 15000L && lyricOriginalDurationMs > 15000L &&
+                                (resolvedDurationForLyrics <= 15000L || durationDrift > 1200L)
+                            ) {
                                 resolvedDurationForLyrics = stableDur
                                 val recomputed = lyricsRepo.estimateSpeedForDuration(
                                     actualDurationMs = stableDur,
@@ -579,7 +736,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     val ly = _lyrics.value
                     if (ly.isNotEmpty() && ly.first().timeMs >= 0) {
                         val spd = _lyricSpeed.value
-                        val effectivePos = ((pos * spd).toLong() + _lyricOffsetMs.value + (120f * spd).toLong()).coerceAtLeast(0L)
+                        val rate = _playbackSpeed.value.coerceIn(0.25f, 4f)
+                        // 120 мс задержки звука — в реальном времени, тексты/позиция — во времени контента
+                        val effectivePos = ((pos * spd).toLong() + _lyricOffsetMs.value + (120f * spd * rate).toLong()).coerceAtLeast(0L)
                         val activeIdx = ly.indexOfLast { it.timeMs <= effectivePos }
                         val activeLine = if (activeIdx >= 0) ly[activeIdx] else null
                         val active = activeLine?.text ?: ""
@@ -694,7 +853,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     fun search(query: String = _searchQuery.value) {
         val clean = query.trim().ifEmpty { "Phonk" }
         searchJob?.cancel()
+        val mySeq = ++searchSeqCounter
         searchJob = viewModelScope.launch {
+            if (mySeq != searchSeqCounter) return@launch
             val offline = !repo.isNetworkAvailable()
             _isOffline.value = offline
             if (offline) {
@@ -729,13 +890,23 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     _errorMsg.value = "Ошибка поиска: ${e.message ?: "проверь интернет"}"
                 }
             } finally {
-                _isSearching.value = false
+                // Индикатор гасит только самый свежий поиск
+                if (mySeq == searchSeqCounter) _isSearching.value = false
             }
         }
     }
 
     fun playFromList(tracks: List<Track>, index: Int) {
         if (index !in tracks.indices) return
+        // Тап по сейчас играющему треку = play/pause-переключение:
+        // позиция и буфер не сбрасываются, трек не перезапускается заново.
+        val cur = _currentTrack.value
+        if (cur != null && controller != null && cur.id == tracks[index].id) {
+            // Контекст очереди — список, из которого сделан тап (skipNext/пред. идут по нему)
+            _queue.value = tracks
+            togglePlayPause()
+            return
+        }
         val offline = !repo.isNetworkAvailable()
         _isOffline.value = offline
         if (offline) {
@@ -863,10 +1034,14 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         seekTargetMs = -1L
         seekHoldUntilMs = 0L
         currentTrackCompletedRecorded = false
+        _lyrics.value = emptyList()
+        _isLoadingLyrics.value = false
         if (!forceFreshStream) retryAttemptedForCurrent = false
 
         playJob?.cancel()
+        val mySeq = ++playSeqCounter
         playJob = viewModelScope.launch {
+            if (mySeq != playSeqCounter) return@launch
             _isLoadingTrack.value = true
             _errorMsg.value = null
             try {
@@ -880,6 +1055,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 _queue.value = updatedQueue
                 _currentTrack.value = resolved
                 _durationMs.value = resolved.durationMs
+                updateQueueSnapshot()
 
                 store.recordSignal(resolved, 1.0)
                 pushWidgetSnapshot()
@@ -898,7 +1074,16 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     .setMediaId(resolved.id)
                     .setMediaMetadata(metadata)
                     .apply {
-                        if (streamUrl.contains(".m3u8", ignoreCase = true) || resolved.formatInfo.contains("HLS", ignoreCase = true)) {
+                        // MIME ставим только для настоящего HLS-потока по http(s).
+                        // Локальные файлы (content://, file://) ExoPlayer определяет сам —
+                        // старый признак formatInfo.contains("HLS") ломал офлайн-воспроизведение
+                        // скачанных m4a/mp3 (плеер парсил файл как HLS-плейлист).
+                        // URL SoundCloud-HLS может не содержать ".m3u8" (.../m3u8?token=...),
+                        // поэтому учитываем и признак formatInfo — но только для http.
+                        val looksLikeHls = streamUrl.contains(".m3u8", ignoreCase = true) ||
+                            streamUrl.contains("/m3u8", ignoreCase = true) ||
+                            resolved.formatInfo.contains("HLS", ignoreCase = true)
+                        if (streamUrl.startsWith("http") && looksLikeHls) {
                             setMimeType(MimeTypes.APPLICATION_M3U8)
                         }
                     }
@@ -906,6 +1091,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
                 val ctrl = controller
                 if (ctrl != null) {
+                    // Защита от гонки: если пока шёл резолв запустился ещё один трек — не трогаем контроллер
+                    if (mySeq != playSeqCounter) return@launch
                     ctrl.setMediaItem(mediaItem)
                     ctrl.prepare()
                     if (seekAfterLoadMs > 500L) {
@@ -927,7 +1114,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 if (e is kotlinx.coroutines.CancellationException) throw e
                 _errorMsg.value = "Не удалось запустить «${track.title}»: ${e.message ?: "ошибка"}"
             } finally {
-                _isLoadingTrack.value = false
+                // Индикатор гасит только самый свежий job; отменённый стартовый не трогает флаг нового
+                if (mySeq == playSeqCounter) _isLoadingTrack.value = false
             }
         }
     }
@@ -960,37 +1148,43 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         _lyricOffsetMs.value = lyricsRepo.getTrackOffsetMs(track.title, track.artist)
         val savedCustomSpeed = lyricsRepo.getTrackCustomSpeed(track.title, track.artist)
         lyricSpeedManuallyLocked = savedCustomSpeed != null
+        _lyricSpeedIsAuto.value = !lyricSpeedManuallyLocked
         _lyricSpeed.value = savedCustomSpeed ?: 1.0f
 
         lyricsJob = viewModelScope.launch {
             _isLoadingLyrics.value = true
             _lyrics.value = emptyList()
-            val queryDur = maxOf(initialDur, _durationMs.value)
-            resolvedDurationForLyrics = queryDur
-            val res = lyricsRepo.fetchLyricsWithTempo(track.title, track.artist, queryDur)
-            lyricOriginalDurationMs = res.originalDurationMs
-            lyricTempoMode = res.tempoMode
-            lyricExplicitSpeed = res.explicitSpeed
+            try {
+                val queryDur = maxOf(initialDur, _durationMs.value)
+                resolvedDurationForLyrics = queryDur
+                val res = lyricsRepo.fetchLyricsWithTempo(track.title, track.artist, queryDur)
+                lyricOriginalDurationMs = res.originalDurationMs
+                lyricTempoMode = res.tempoMode
+                lyricExplicitSpeed = res.explicitSpeed
 
-            val liveDur = maxOf(track.durationMs, _durationMs.value)
-            val autoSpd = if (liveDur > 15000L && res.originalDurationMs > 15000L) {
-                resolvedDurationForLyrics = liveDur
-                lyricsRepo.estimateSpeedForDuration(
-                    actualDurationMs = liveDur,
-                    originalDurationMs = res.originalDurationMs,
-                    tempoMode = res.tempoMode,
-                    explicitSpeed = res.explicitSpeed,
-                    lastLyricTimeMs = res.lines.lastOrNull()?.timeMs ?: 0L
-                )
-            } else {
-                res.detectedSpeed
+                val liveDur = _durationMs.value.coerceAtLeast(track.durationMs)
+                val autoSpd = if (liveDur > 15000L && res.originalDurationMs > 15000L) {
+                    resolvedDurationForLyrics = liveDur
+                    lyricsRepo.estimateSpeedForDuration(
+                        actualDurationMs = liveDur,
+                        originalDurationMs = res.originalDurationMs,
+                        tempoMode = res.tempoMode,
+                        explicitSpeed = res.explicitSpeed,
+                        lastLyricTimeMs = res.lines.lastOrNull()?.timeMs ?: 0L
+                    )
+                } else {
+                    res.detectedSpeed
+                }
+                lyricAutoSpeed = autoSpd
+                if (!lyricSpeedManuallyLocked) {
+                    _lyricSpeed.value = autoSpd
+                }
+                _lyrics.value = res.lines
+            } catch (_: Throwable) {
+                // lyrics fetch failed — leave empty list and loading=false
+            } finally {
+                _isLoadingLyrics.value = false
             }
-            lyricAutoSpeed = autoSpd
-            if (!lyricSpeedManuallyLocked) {
-                _lyricSpeed.value = autoSpd
-            }
-            _lyrics.value = res.lines
-            _isLoadingLyrics.value = false
         }
     }
 
@@ -1012,6 +1206,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         val clamped = (_lyricSpeed.value + delta).coerceIn(0.55f, 1.80f)
         val next = (kotlin.math.round(clamped * 100f) / 100f)
         lyricSpeedManuallyLocked = true
+        _lyricSpeedIsAuto.value = false
         _lyricSpeed.value = next
         lyricsRepo.setTrackCustomSpeed(tr.title, tr.artist, next)
     }
@@ -1019,6 +1214,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     fun resetLyricsSpeed() {
         val tr = _currentTrack.value ?: return
         lyricSpeedManuallyLocked = false
+        _lyricSpeedIsAuto.value = true
         _lyricSpeed.value = lyricAutoSpeed
         lyricsRepo.clearTrackCustomSpeed(tr.title, tr.artist)
     }
@@ -1042,8 +1238,13 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 _favorites.value = store.getFavorites()
                 _playlists.value = store.getPlaylists()
                 _searchResults.value = _searchResults.value.map { if (it.id == downloaded.id) downloaded else it }
+                // Актуализируем и текущую очередь: ре-тап по треку пойдёт из локального файла
+                _queue.value = _queue.value.map { if (it.id == downloaded.id) downloaded else it }
+                updateQueueSnapshot()
                 if (_currentTrack.value?.id == downloaded.id) {
                     _currentTrack.value = downloaded
+                    // Виджет/уведомление получат свежий formatInfo (локальный файл)
+                    pushWidgetSnapshot()
                 }
                 refreshLocalTracks()
                 _infoBanner.value = "Скачано для офлайна: ${downloaded.title}"
@@ -1060,9 +1261,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             _errorMsg.value = "Для скачивания плейлиста нужен интернет"
             return
         }
-        val toDownload = playlist.tracks.filter { !it.isLocal && !repo.isUriReadable(it.downloadedUri) }
+        val toDownload = playlist.tracks.filter {
+            !it.isLocal && !repo.isUriReadable(it.downloadedUri) && it.id !in _downloadingIds.value
+        }
         if (toDownload.isEmpty()) {
-            _infoBanner.value = "Все треки плейлиста уже скачаны"
+            _infoBanner.value = "Все треки плейлиста уже скачаны или скачиваются"
             return
         }
         viewModelScope.launch {
@@ -1079,9 +1282,18 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     _downloadingIds.value = _downloadingIds.value - tr.id
                 }
             }
-            _downloadedTracks.value = loadValidDownloadedTracks()
+            _downloadedTracks.value = withContext(Dispatchers.IO) { loadValidDownloadedTracks() }
             _favorites.value = store.getFavorites()
             _playlists.value = store.getPlaylists()
+            val downloadedNow = store.getDownloadedTracks()
+            _queue.value = _queue.value.map { q -> downloadedNow.firstOrNull { it.id == q.id } ?: q }
+            // currentTrack тоже синхронизируем (как в downloadTrack) — виджет получит свежий formatInfo
+            _currentTrack.value?.let { cur ->
+                downloadedNow.firstOrNull { it.id == cur.id }?.let { fresh ->
+                    _currentTrack.value = fresh
+                    pushWidgetSnapshot()
+                }
+            }
             refreshLocalTracks()
             _infoBanner.value = "Скачано $ok из ${toDownload.size} треков для офлайна"
         }
@@ -1237,8 +1449,18 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun addTrackToPlaylist(playlistId: String, track: Track) {
-        _playlists.value = store.addTrackToPlaylist(playlistId, track)
+        // Честный фидбек: если трек уже в плейлисте — store проигнорирует добавление,
+        // но раньше пользователь видел ложное «Добавлено»
+        val alreadyThere = _playlists.value
+            .firstOrNull { it.id == playlistId }
+            ?.tracks
+            ?.any { it.id == track.id } == true
         val plName = _playlists.value.firstOrNull { it.id == playlistId }?.name ?: "плейлист"
+        if (alreadyThere) {
+            _infoBanner.value = "Трек уже в «$plName»"
+            return
+        }
+        _playlists.value = store.addTrackToPlaylist(playlistId, track)
         _infoBanner.value = "Добавлено в «$plName»"
     }
 
@@ -1296,7 +1518,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         _profiles.value = store.getProfiles()
         _favorites.value = store.getFavorites()
         _playlists.value = store.getPlaylists()
-        _downloadedTracks.value = loadValidDownloadedTracks()
+        viewModelScope.launch {
+            _downloadedTracks.value = withContext(Dispatchers.IO) { loadValidDownloadedTracks() }
+        }
         refreshRecommendations()
     }
 
@@ -1346,16 +1570,24 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setGlassTransparency(value: Float) {
         val clamped = value.coerceIn(0.05f, 0.90f)
-        store.setGlassTransparency(clamped)
         _glassSettings.value = _glassSettings.value.copy(transparency = clamped)
         WidgetUpdater.refreshGlassAppearance(app)
     }
 
+    fun commitGlassTransparency() {
+        val clamped = _glassSettings.value.transparency.coerceIn(0.05f, 0.90f)
+        store.setGlassTransparency(clamped)
+    }
+
     fun setGlassBlurDp(value: Float) {
         val clamped = value.coerceIn(0f, 72f)
-        store.setGlassBlurDp(clamped)
         _glassSettings.value = _glassSettings.value.copy(blurDp = clamped)
         WidgetUpdater.refreshGlassAppearance(app)
+    }
+
+    fun commitGlassBlurDp() {
+        val clamped = _glassSettings.value.blurDp.coerceIn(0f, 72f)
+        store.setGlassBlurDp(clamped)
     }
 
     fun applyGlassPreset(enabled: Boolean, transparency: Float, blurDp: Float) {
@@ -1531,6 +1763,12 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     override fun onCleared() {
+        viewModelCleared = true
+        // Снимаем регистрацию UI-обработчика команд виджета: дальше команды
+        // (play/next/prev) исполняет headless-fallback в MusicService
+        if (WidgetActions.uiHandler == ::onWidgetCommand) {
+            WidgetActions.uiHandler = null
+        }
         controller?.release()
         controller = null
         super.onCleared()

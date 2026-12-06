@@ -12,8 +12,8 @@ android {
         applicationId = "com.violetmusic.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 39
-        versionName = "4.8.9"
+        versionCode = 42
+        versionName = "4.9.2"
     }
 
     buildTypes {

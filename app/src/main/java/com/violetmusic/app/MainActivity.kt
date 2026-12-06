@@ -31,7 +31,6 @@ import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -47,13 +46,18 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -65,6 +69,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -79,6 +84,7 @@ import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.BlurredEdgeTreatment
@@ -112,6 +118,8 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -123,6 +131,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import coil.compose.AsyncImage
+import com.violetmusic.app.model.AudioQuality
 import com.violetmusic.app.model.CanvasClip
 import com.violetmusic.app.model.LyricLine
 import com.violetmusic.app.model.Track
@@ -130,6 +139,7 @@ import com.violetmusic.app.model.UserPlaylist
 import com.violetmusic.app.ui.PlayerViewModel
 import com.violetmusic.app.ui.theme.AppColorTheme
 import com.violetmusic.app.ui.theme.BlueObsidianPalette
+import com.violetmusic.app.ui.theme.ZuluPalette
 import com.violetmusic.app.ui.theme.LocalGlassTheme
 import com.violetmusic.app.ui.theme.VioletBlackPalette
 import com.violetmusic.app.ui.theme.VioletMusicTheme
@@ -152,6 +162,7 @@ import androidx.media3.ui.PlayerView
 import com.violetmusic.app.widget.VioletMiniWidgetProvider
 import com.violetmusic.app.widget.VioletWaveWidgetProvider
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.Request
@@ -223,22 +234,80 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+/**
+ * Пары (interactionSource, modifier) для «press-scale» фидбека:
+ * кнопка мягко сжимается при нажатии. Источник нужно передать в clickable,
+ * а modifier — приложить к тому же элементу.
+ */
+@Composable
+private fun rememberPressScale(): Pair<MutableInteractionSource, Modifier> {
+    val source = remember { MutableInteractionSource() }
+    val pressed by source.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed) 0.93f else 1f,
+        animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMedium),
+        label = "pressScale"
+    )
+    return source to Modifier.graphicsLayer {
+        scaleX = scale
+        scaleY = scale
+    }
+}
+
 private enum class AppTab {
     HOME, LIBRARY, AUDIO
 }
 
+// ── Глобальный трекер «движения» (Stage 3): live-анимации интерфейса работают
+//    только во время активного жеста пользователя (свайп/скролл/драг). В покое
+//    все непрерывные анимации полностью замирают — остаётся статичная
+//    подсветка-блик по верхней кромке панелей (статичные градиентные бордеры). ──
+private object AppMotion {
+    val active = mutableStateOf(false)
+    private val seq = java.util.concurrent.atomic.AtomicInteger(0)
+
+    fun onGestureStart(): Int {
+        active.value = true
+        return seq.incrementAndGet()
+    }
+
+    /** Сбрасывает активность через grace-период, если не было нового жеста */
+    fun scheduleIdleReset(mySeq: Int, scope: kotlinx.coroutines.CoroutineScope) {
+        scope.launch {
+            delay(600)
+            if (seq.get() == mySeq) active.value = false
+        }
+    }
+}
+
+/**
+ * Фаза для «живых» анимаций: крутится только пока пользователь взаимодействует
+ * с интерфейсом; в покое плавно замирает на текущем значении (без рывка).
+ */
+@Composable
+private fun rememberMotionPhase(periodMillis: Int, label: String): Float {
+    val motionOn = AppMotion.active.value
+    val phase = remember { Animatable(0f) }
+    LaunchedEffect(motionOn, label) {
+        if (motionOn) {
+            phase.animateTo(
+                targetValue = 6.2831855f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = periodMillis, easing = LinearEasing),
+                    repeatMode = RepeatMode.Restart
+                )
+            )
+        } else {
+            phase.stop()
+        }
+    }
+    return phase.value
+}
+
 @Composable
 private fun rememberIridescentPurpleBrush(phaseShift: Float = 0f): Brush {
-    val infinite = rememberInfiniteTransition(label = "iridescentPurple")
-    val flow by infinite.animateFloat(
-        initialValue = 0f,
-        targetValue = 6.2831855f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2800, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "shimmerFlow"
-    )
+    // Шиммер течёт только во время свайпа/жеста; в покое — статичный блик
+    val flow = rememberMotionPhase(2800, "iridescentPurple")
     val t = flow + phaseShift
     val cA = VioletBlackPalette.ShimmerA
     val cB = VioletBlackPalette.ShimmerB
@@ -259,16 +328,8 @@ private fun AnimatedTrackEqBars(
     color: Color = VioletBlackPalette.AccentSoft,
     modifier: Modifier = Modifier
 ) {
-    val infinite = rememberInfiniteTransition(label = "trackEqBars")
-    val phase by infinite.animateFloat(
-        initialValue = 0f,
-        targetValue = 6.2831855f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1200, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "eqBarsPhase"
-    )
+    // Анимация баров идёт только при активном взаимодействии; в покое — статичные бары
+    val phase = rememberMotionPhase(1200, "trackEqBars")
     Row(
         horizontalArrangement = Arrangement.spacedBy(2.5.dp),
         verticalAlignment = Alignment.Bottom,
@@ -298,6 +359,7 @@ private fun AnimatedFavoriteButton(
 ) {
     val glass = LocalGlassTheme.current
     val isBlueTheme = glass.themeId == AppColorTheme.BLACK_BLUE.id
+    val isZuluTheme = glass.themeId == AppColorTheme.ZULU.id
 
     var prevFav by remember(trackKey) { mutableStateOf(isFav) }
     val burstProgress = remember(trackKey) { Animatable(0f) }
@@ -309,7 +371,7 @@ private fun AnimatedFavoriteButton(
             // Newly favorited: run signature theme animation!
             prevFav = true
             burstProgress.snapTo(0f)
-            heartScale.snapTo(if (isBlueTheme) 0.62f else 0.70f)
+            heartScale.snapTo(if (isZuluTheme) 0.66f else if (isBlueTheme) 0.62f else 0.70f)
             launch {
                 burstProgress.animateTo(
                     targetValue = 1f,
@@ -352,7 +414,7 @@ private fun AnimatedFavoriteButton(
     }
 
     val targetTint = if (isFav) {
-        if (isBlueTheme) Color(0xFF60A5FA) else Color(0xFFE879F9)
+        if (isZuluTheme) Color(0xFF1ED760) else if (isBlueTheme) Color(0xFF60A5FA) else Color(0xFFE879F9)
     } else {
         inactiveTint
     }
@@ -381,7 +443,62 @@ private fun AnimatedFavoriteButton(
                 val baseR = size.minDimension * 0.48f
                 val fade = (1f - t).coerceIn(0f, 1f)
 
-                if (isBlueTheme) {
+                if (isZuluTheme) {
+                    // ZULU THEME: Green Sonic Pulse + Leaf Shards + Echo Rings
+                    // 1) Expanding lime-green sonar ring
+                    drawCircle(
+                        color = Color(0xFF1ED760).copy(alpha = 0.80f * fade * fade),
+                        radius = baseR * (0.45f + t * 2.05f),
+                        center = Offset(cx, cy),
+                        style = Stroke(width = (3.0f * (1f - t * 0.7f)).dp.toPx())
+                    )
+                    if (t > 0.12f) {
+                        val t2 = ((t - 0.12f) / 0.88f).coerceIn(0f, 1f)
+                        drawCircle(
+                            color = Color(0xFF1DB954).copy(alpha = 0.66f * (1f - t2)),
+                            radius = baseR * (0.38f + t2 * 1.85f),
+                            center = Offset(cx, cy),
+                            style = Stroke(width = (2.0f * (1f - t2 * 0.6f)).dp.toPx())
+                        )
+                    }
+
+                    // 2) 8 sharp emerald shards + staggered micro-dots
+                    val shardCount = 8
+                    for (i in 0 until shardCount) {
+                        val angle = (i * (2.0 * PI / shardCount)).toFloat()
+                        val dist = baseR * (0.55f + t * 1.90f)
+                        val px = cx + cos(angle) * dist
+                        val py = cy + sin(angle) * dist
+                        val shardLen = (5.0f * fade + 1.2f).dp.toPx()
+                        val shardW = (2.1f * fade + 0.6f).dp.toPx()
+                        val dx = cos(angle)
+                        val dy = sin(angle)
+                        val nx = -dy
+                        val ny = dx
+
+                        val path = Path().apply {
+                            moveTo(px + dx * shardLen, py + dy * shardLen)
+                            lineTo(px + nx * shardW, py + ny * shardW)
+                            lineTo(px - dx * shardLen * 0.65f, py - dy * shardLen * 0.65f)
+                            lineTo(px - nx * shardW, py - ny * shardW)
+                            close()
+                        }
+                        val col = when (i % 3) {
+                            0 -> Color(0xFF1ED760)
+                            1 -> Color(0xFF4ADE80)
+                            else -> Color(0xFFBBF7D0)
+                        }
+                        drawPath(path = path, color = col.copy(alpha = 0.92f * fade))
+
+                        val midAngle = angle + (PI / shardCount).toFloat()
+                        val dotDist = baseR * (0.35f + t * 1.50f)
+                        drawCircle(
+                            color = Color(0xFF86EFAC).copy(alpha = 0.85f * fade),
+                            radius = (1.8f * fade).dp.toPx(),
+                            center = Offset(cx + cos(midAngle) * dotDist, cy + sin(midAngle) * dotDist)
+                        )
+                    }
+                } else if (isBlueTheme) {
                     // BLACK-BLUE THEME: Ice Crystal Cyber Shockwave + Diamond Shards + Cross Flare
                     // 1) Dual staggered cyan/royal sonar rings
                     val ring1R = baseR * (0.45f + t * 2.15f)
@@ -516,7 +633,7 @@ private fun AnimatedFavoriteButton(
 
         Icon(
             imageVector = if (isFav) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
-            contentDescription = null,
+            contentDescription = if (isFav) "Убрать из избранного" else "В избранное",
             tint = heartColor,
             modifier = Modifier
                 .size(iconSize)
@@ -534,10 +651,10 @@ private fun VioletMusicRoot(vm: PlayerViewModel) {
     val context = LocalContext.current
     val mainPagerState = rememberPagerState(initialPage = 0, pageCount = { AppTab.entries.size })
     val mainScope = rememberCoroutineScope()
-    var showFullPlayer by remember { mutableStateOf(false) }
+    var showFullPlayer by rememberSaveable { mutableStateOf(false) }
     var playerSwipeDismissed by remember { mutableStateOf(false) }
     var playerBackdropDimAlpha by remember { mutableFloatStateOf(1f) }
-    var showProfileDialog by remember { mutableStateOf(false) }
+    var showProfileDialog by rememberSaveable { mutableStateOf(false) }
     var trackForPlaylistAdd by remember { mutableStateOf<Track?>(null) }
 
     val permission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -565,10 +682,12 @@ private fun VioletMusicRoot(vm: PlayerViewModel) {
     val showWidgetPicker by vm.showWidgetPicker.collectAsState()
     val glass = LocalGlassTheme.current
 
+    // «Хвост» текста для exit-анимации баннеров: обновление через LaunchedEffect,
+    // а не записью в state прямо во время композиции (антипаттерн Compose)
     var lastErrorText by remember { mutableStateOf("") }
-    if (errorMsg != null) lastErrorText = errorMsg!!
+    LaunchedEffect(errorMsg) { if (errorMsg != null) lastErrorText = errorMsg ?: "" }
     var lastInfoText by remember { mutableStateOf("") }
-    if (infoBanner != null) lastInfoText = infoBanner!!
+    LaunchedEffect(infoBanner) { if (infoBanner != null) lastInfoText = infoBanner ?: "" }
 
     LaunchedEffect(showFullPlayer) {
         if (showFullPlayer) {
@@ -582,9 +701,25 @@ private fun VioletMusicRoot(vm: PlayerViewModel) {
         showFullPlayer = false
     }
 
+    // Сцена для отложенного сброса «покоя» motion-трекера
+    val motionResetScope = rememberCoroutineScope()
+
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .pointerInput(Unit) {
+                // Глобальный детектор движения: любой жест (свайп, скролл, драг)
+                // «оживляет» motion-анимации; 600 мс после последнего касания — покой
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    val mySeq = AppMotion.onGestureStart()
+                    do {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        if (event.changes.none { it.pressed }) break
+                    } while (true)
+                    AppMotion.scheduleIdleReset(mySeq, motionResetScope)
+                }
+            }
             .background(VioletBlackPalette.BgMain)
     ) {
         GlassAmbientBackdrop(
@@ -827,6 +962,9 @@ private fun VioletMusicRoot(vm: PlayerViewModel) {
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
+                // Если висит баннер ошибки — инфо-баннер уводим под него,
+                // чтобы два баннера не наезжали друг на друга
+                .padding(top = if (errorMsg != null) 76.dp else 0.dp)
         ) {
             SwipeUpDismissBanner(
                 message = lastInfoText,
@@ -869,15 +1007,51 @@ private fun SwipeUpDismissBanner(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var dragOffsetY by remember(message) { mutableFloatStateOf(0f) }
-    val animOffsetY by animateFloatAsState(targetValue = dragOffsetY, label = "bannerDrag")
-    val alphaFactor = (1f + animOffsetY / 140f).coerceIn(0.15f, 1f)
+    // Stage 4: чистая жест-физика — offset идёт 1:1 за пальцем (snapTo, без лага),
+    // на отпускании spring-возврат либо плавный вылет с учётом fling-скорости.
+    // Состояние привязано к типу (isError), а не к тексту: смена сообщения
+    // во время жеста не сбрасывает offset и не отменяет жест.
+    val offsetY = remember(isError) { Animatable(0f) }
+    val scope = rememberCoroutineScope()
+    var dismissing by remember(isError) { mutableStateOf(false) }
+    var flingVelocity by remember(isError) { mutableFloatStateOf(0f) }
+    var lastDragAtNs by remember(isError) { mutableLongStateOf(0L) }
+
+    suspend fun settleOrDismiss() {
+        // Скорость устаревает: если палец замер до отпускания — fling не считаем
+        val dragStaleNs = System.nanoTime() - lastDragAtNs
+        val effectiveVelocity = if (lastDragAtNs == 0L || dragStaleNs > 130_000_000L) 0f else flingVelocity
+        val shouldDismiss = !dismissing && (offsetY.value < -34f || effectiveVelocity < -650f)
+        if (shouldDismiss) {
+            dismissing = true
+            offsetY.animateTo(
+                targetValue = -190f,
+                animationSpec = tween(durationMillis = 190, easing = FastOutSlowInEasing)
+            )
+            onDismiss()
+        } else {
+            flingVelocity = 0f
+            offsetY.animateTo(
+                targetValue = 0f,
+                animationSpec = spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow)
+            )
+        }
+    }
+
+    // Естественная деградация: по мере увода вверх — лёгкое затухание и минискайл
+    val dragProgress = (-offsetY.value / 130f).coerceIn(0f, 1f)
+    val alphaFactor = (1f - dragProgress * 0.82f).coerceAtLeast(0.18f)
+    val dragScale = 1f - dragProgress * 0.035f
 
     Box(
         modifier = modifier
             .padding(14.dp)
-            .offset { IntOffset(0, animOffsetY.roundToInt()) }
-            .alpha(alphaFactor)
+            .graphicsLayer {
+                translationY = offsetY.value
+                alpha = alphaFactor
+                scaleX = dragScale
+                scaleY = dragScale
+            }
             .shadow(16.dp, RoundedCornerShape(18.dp))
             .clip(RoundedCornerShape(18.dp))
             .background(if (isError) Color(0xF22A121C) else VioletBlackPalette.BannerBg)
@@ -887,28 +1061,38 @@ private fun SwipeUpDismissBanner(
                 else VioletBlackPalette.AccentSoft.copy(alpha = 0.6f),
                 RoundedCornerShape(18.dp)
             )
-            .pointerInput(message) {
+            .pointerInput(isError) {
                 detectVerticalDragGestures(
                     onVerticalDrag = { change, dragAmount ->
                         change.consume()
-                        dragOffsetY = (dragOffsetY + dragAmount).coerceAtMost(18f)
-                        if (dragOffsetY < -85f) {
-                            onDismiss()
+                        if (!dismissing) {
+                            // Сглаженная оценка скорости жеста (px/с) для инерционного закрытия
+                            val now = System.nanoTime()
+                            val dtSec = if (lastDragAtNs == 0L) {
+                                0.016f
+                            } else {
+                                ((now - lastDragAtNs) / 1_000_000_000f).coerceAtLeast(0.004f)
+                            }
+                            lastDragAtNs = now
+                            flingVelocity = flingVelocity * 0.55f + (dragAmount / dtSec) * 0.45f
+                            scope.launch { offsetY.snapTo((offsetY.value + dragAmount).coerceAtMost(18f)) }
                         }
                     },
                     onDragEnd = {
-                        if (dragOffsetY < -36f) {
-                            onDismiss()
-                        } else {
-                            dragOffsetY = 0f
-                        }
+                        scope.launch { settleOrDismiss() }
                     },
                     onDragCancel = {
-                        dragOffsetY = 0f
+                        flingVelocity = 0f
+                        scope.launch {
+                            offsetY.animateTo(
+                                targetValue = 0f,
+                                animationSpec = spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow)
+                            )
+                        }
                     }
                 )
             }
-            .clickable(onClick = onDismiss)
+            .clickable(enabled = !dismissing, onClick = onDismiss)
             .padding(horizontal = 16.dp, vertical = 10.dp)
     ) {
         Text(
@@ -1056,10 +1240,13 @@ private fun GlassAmbientBackdrop(
     val c2 by animateColorAsState(extractedPalette.second, tween(1300), label = "orbColor2")
     val c3 by animateColorAsState(extractedPalette.third, tween(1300), label = "orbColor3")
 
-    // Smooth continuous drifting phase (matches Spicy Lyrics live cover mesh flow)
+    // Smooth continuous drifting phase (matches Spicy Lyrics live cover mesh flow).
+    // Stage 3: дрейф орбов идёт только во время активного взаимодействия; в покое — статика.
     var flowPhase by remember { mutableFloatStateOf(0.8f) }
-    LaunchedEffect(isPlaying, karaoke, glass.enabled) {
+    val motionOn = AppMotion.active.value
+    LaunchedEffect(isPlaying, karaoke, glass.enabled, motionOn) {
         if (!karaoke && !glass.enabled) return@LaunchedEffect
+        if (!motionOn) return@LaunchedEffect
         var lastNs = 0L
         while (true) {
             withFrameNanos { frameNs ->
@@ -1336,12 +1523,26 @@ private fun HomeDiscoverScreen(
     val recs by vm.recommendations.collectAsState()
     val isLoadingRecs by vm.isLoadingRecs.collectAsState()
     val query by vm.searchQuery.collectAsState()
-    val results by vm.searchResults.collectAsState()
+    val rawResults by vm.searchResults.collectAsState()
     val isSearching by vm.isSearching.collectAsState()
     val currentTrack by vm.currentTrack.collectAsState()
     val isPlaying by vm.isPlaying.collectAsState()
     val downloadingIds by vm.downloadingIds.collectAsState()
     val isOffline by vm.isOffline.collectAsState()
+    // Подписка на избранное: без неё сердце на главном экране НЕ обновлялось
+    // после тапа (чтение StateFlow.value вне подписки не вызывает рекомпозицию)
+    val favorites by vm.favorites.collectAsState()
+    val favIds = remember(favorites) { favorites.mapTo(HashSet()) { it.id } }
+    // Дедупликация: дубль в выдаче крашит LazyColumn (Key was already used)
+    val results = remember(rawResults) { rawResults.distinctBy { it.id } }
+    val recTracks = remember(recs) { recs.tracks.distinctBy { it.id } }
+    // Stage 3: версия берётся из реального packageInfo приложения, а не хардкод
+    val context = LocalContext.current
+    val appVersionLabel = remember {
+        runCatching {
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: "4.9.2"
+    }
 
     Column(modifier = Modifier.fillMaxSize()) {
         // Header with Settings + Widgets + Profile buttons
@@ -1361,7 +1562,7 @@ private fun HomeDiscoverScreen(
                     letterSpacing = (-0.5).sp
                 )
                 Text(
-                    text = if (isOffline) "v4.7.5 • Офлайн-режим (без сети)" else "v4.7.5 • Текст + Видеообложки",
+                    text = if (isOffline) "v$appVersionLabel • Офлайн-режим" else "v$appVersionLabel",
                     color = if (isOffline) Color(0xFFFBBF24) else VioletBlackPalette.AccentSoft.copy(alpha = 0.88f),
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium
@@ -1578,24 +1779,24 @@ private fun HomeDiscoverScreen(
             item {
                 SmartWaveBanner(
                     reason = recs.reasonText.ifBlank { "Анализируем вкус..." },
-                    trackCount = recs.tracks.size,
-                    hasTracks = recs.tracks.isNotEmpty(),
+                    trackCount = recTracks.size,
+                    hasTracks = recTracks.isNotEmpty(),
                     isLoading = isLoadingRecs,
-                    onPlayWave = { if (recs.tracks.isNotEmpty()) vm.playFromList(recs.tracks, 0) },
+                    onPlayWave = { if (recTracks.isNotEmpty()) vm.playFromList(recTracks, 0) },
                     onRefresh = { vm.refreshRecommendations() }
                 )
 
-                if (recs.tracks.isNotEmpty()) {
+                if (recTracks.isNotEmpty()) {
                     LazyRow(
                         contentPadding = PaddingValues(horizontal = 18.dp),
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        itemsIndexed(recs.tracks, key = { _, t -> "rec_${t.id}" }) { idx, track ->
+                        itemsIndexed(recTracks, key = { _, t -> "rec_${t.id}" }) { idx, track ->
                             FeaturedTrackCard(
                                 track = track,
                                 isActive = currentTrack?.id == track.id,
                                 isPlaying = isPlaying,
-                                onClick = { vm.playFromList(recs.tracks, idx) }
+                                onClick = { vm.playFromList(recTracks, idx) }
                             )
                         }
                     }
@@ -1694,7 +1895,7 @@ private fun HomeDiscoverScreen(
                             track = track,
                             isActive = currentTrack?.id == track.id,
                             isPlaying = isPlaying,
-                            isFav = vm.isFavorite(track.id),
+                            isFav = track.id in favIds,
                             isDownloading = track.id in downloadingIds,
                             onClick = { vm.playFromList(results, idx) },
                             onToggleFav = { vm.toggleFavorite(track) },
@@ -1795,17 +1996,24 @@ private fun SmartWaveBanner(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                val wavePress = rememberPressScale()
                 Box(
                     modifier = Modifier
                         .weight(1f)
                         .height(44.dp)
+                        .then(wavePress.second)
                         .clip(RoundedCornerShape(14.dp))
                         .background(
                             Brush.horizontalGradient(
                                 listOf(VioletBlackPalette.AccentPurple, VioletBlackPalette.AccentSoft)
                             )
                         )
-                        .clickable(enabled = hasTracks, onClick = onPlayWave),
+                        .clickable(
+                            interactionSource = wavePress.first,
+                            indication = null,
+                            enabled = hasTracks,
+                            onClick = onPlayWave
+                        ),
                     contentAlignment = Alignment.Center
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -2052,9 +2260,14 @@ private fun LibraryScreen(
     onAddToPlaylist: (Track) -> Unit
 ) {
     val playlists by vm.playlists.collectAsState()
-    val downloadedTracks by vm.downloadedTracks.collectAsState()
-    val favorites by vm.favorites.collectAsState()
-    val localTracks by vm.localTracks.collectAsState()
+    val rawDownloaded by vm.downloadedTracks.collectAsState()
+    val rawFavorites by vm.favorites.collectAsState()
+    val rawLocal by vm.localTracks.collectAsState()
+    // Дедупликация по id: дубль в выдаче/источнике иначе крашит LazyColumn
+    // (IllegalArgumentException: Key was already used)
+    val downloadedTracks = remember(rawDownloaded) { rawDownloaded.distinctBy { it.id } }
+    val favorites = remember(rawFavorites) { rawFavorites.distinctBy { it.id } }
+    val localTracks = remember(rawLocal) { rawLocal.distinctBy { it.id } }
     val currentTrack by vm.currentTrack.collectAsState()
     val isPlaying by vm.isPlaying.collectAsState()
     val isImporting by vm.isImporting.collectAsState()
@@ -2076,11 +2289,12 @@ private fun LibraryScreen(
     val tabBounds = remember { mutableStateMapOf<Int, Pair<Float, Float>>() }
     val density = LocalDensity.current
 
-    var openedPlaylistId by remember { mutableStateOf<String?>(null) }
-    var showImportDialog by remember { mutableStateOf(false) }
-    var showCreatePlaylistDialog by remember { mutableStateOf(false) }
-    var showTabOrderDialog by remember { mutableStateOf(false) }
+    var openedPlaylistId by rememberSaveable { mutableStateOf<String?>(null) }
+    var showImportDialog by rememberSaveable { mutableStateOf(false) }
+    var showCreatePlaylistDialog by rememberSaveable { mutableStateOf(false) }
+    var showTabOrderDialog by rememberSaveable { mutableStateOf(false) }
     var renamingPlaylist by remember { mutableStateOf<UserPlaylist?>(null) }
+    var deletingPlaylist by remember { mutableStateOf<UserPlaylist?>(null) }
     var draggingTabKey by remember { mutableStateOf<String?>(null) }
     var dragAccumX by remember { mutableFloatStateOf(0f) }
 
@@ -2093,19 +2307,24 @@ private fun LibraryScreen(
         openedPlaylist?.let { vm.hydratePlaylistIfNeeded(it) }
     }
 
-    LaunchedEffect(libPagerState.currentPage, orderedTabs) {
+    // Обновление локальных треков — только при входе на вкладку «На телефоне»,
+    // а не на каждую микро-перестановку вкладок (drag-reorder меняет orderedTabs)
+    LaunchedEffect(libPagerState.currentPage) {
         if (orderedTabs.getOrNull(libPagerState.currentPage) == LibraryTab.LOCAL && hasPerm) {
             vm.refreshLocalTracks()
         }
-        tabBounds[libPagerState.currentPage]?.let { (left, width) ->
+    }
+    LaunchedEffect(orderedTabs) {
+        tabBounds[libPagerState.currentPage]?.let { (left, _) ->
             val targetScroll = (left - with(density) { 48.dp.toPx() }).roundToInt().coerceAtLeast(0)
             tabScrollState.animateScrollTo(targetScroll)
-            if (width > 0f) Unit
         }
     }
 
     AnimatedContent(
-        targetState = openedPlaylist,
+        // Ключ перехода — только id: иначе любое изменение содержимого
+        // (удаление трека, догрузка обложек) запускало полноэкранную анимацию
+        targetState = openedPlaylist?.id,
         transitionSpec = {
             if (targetState != null) {
                 (slideInHorizontally(tween(260, easing = FastOutSlowInEasing)) { it / 3 } + fadeIn(tween(200)))
@@ -2116,7 +2335,10 @@ private fun LibraryScreen(
             }
         },
         label = "libraryPlaylistTransition"
-    ) { activePl ->
+    ) { activeId ->
+        val activePl = remember(activeId, playlists) {
+            activeId?.let { id -> playlists.firstOrNull { it.id == id } }
+        }
         if (activePl != null) {
             PlaylistDetailView(
                 playlist = activePl,
@@ -2127,10 +2349,7 @@ private fun LibraryScreen(
                 onShufflePlay = { vm.shufflePlusPlay(activePl.tracks) },
                 onDownloadAll = { vm.downloadPlaylist(activePl) },
                 onRename = { renamingPlaylist = activePl },
-                onDelete = {
-                    vm.deletePlaylist(activePl.id)
-                    openedPlaylistId = null
-                },
+                onDelete = { deletingPlaylist = activePl },
                 onPlayIndex = { idx -> vm.playFromList(activePl.tracks, idx) },
                 onToggleFav = { vm.toggleFavorite(it) },
                 onRemoveTrack = { trackId -> vm.removeTrackFromPlaylist(activePl.id, trackId) },
@@ -2377,9 +2596,19 @@ private fun LibraryScreen(
                                             }
                                             OutlinedButton(
                                                 onClick = { showImportDialog = true },
-                                                shape = RoundedCornerShape(50)
+                                                colors = ButtonDefaults.outlinedButtonColors(contentColor = VioletBlackPalette.AccentSoft),
+                                                border = BorderStroke(1.dp, VioletBlackPalette.AccentSoft.copy(alpha = 0.45f)),
+                                                shape = RoundedCornerShape(50),
+                                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp)
                                             ) {
-                                                Text("SC / Spotify", color = VioletBlackPalette.AccentSoft)
+                                                Icon(
+                                                    imageVector = Icons.Rounded.CloudDownload,
+                                                    contentDescription = null,
+                                                    tint = VioletBlackPalette.AccentSoft,
+                                                    modifier = Modifier.size(15.dp)
+                                                )
+                                                Spacer(Modifier.width(6.dp))
+                                                Text("SC / Spotify", fontWeight = FontWeight.SemiBold)
                                             }
                                         }
                                     }
@@ -2673,6 +2902,36 @@ private fun LibraryScreen(
         )
     }
 
+    deletingPlaylist?.let { pl ->
+        AlertDialog(
+            onDismissRequest = { deletingPlaylist = null },
+            containerColor = VioletBlackPalette.BgElevated,
+            title = {
+                Text("Удалить плейлист?", color = VioletBlackPalette.TextPrimary, fontWeight = FontWeight.Bold)
+            },
+            text = {
+                Text(
+                    "«${pl.name}» будет удалён вместе с ${pl.tracks.size} трек(ами). Это действие нельзя отменить.",
+                    color = VioletBlackPalette.TextSubdued
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    vm.deletePlaylist(pl.id)
+                    openedPlaylistId = null
+                    deletingPlaylist = null
+                }) {
+                    Text("Удалить", color = Color(0xFFFF5252), fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingPlaylist = null }) {
+                    Text("Отмена", color = VioletBlackPalette.AccentSoft)
+                }
+            }
+        )
+    }
+
     if (showTabOrderDialog) {
         AlertDialog(
             onDismissRequest = { showTabOrderDialog = false },
@@ -2875,9 +3134,14 @@ private fun ProfileLoginDialog(
     val activeProfile by vm.activeProfile.collectAsState()
     val profiles by vm.profiles.collectAsState()
     val isLoggingIn by vm.isLoggingIn.collectAsState()
+    val authUser by vm.authUser.collectAsState()
+    val isAuthBusy by vm.isAuthBusy.collectAsState()
 
     var nameInput by remember { mutableStateOf("") }
     var scInput by remember { mutableStateOf("") }
+    var emailInput by remember { mutableStateOf("") }
+    var passwordInput by remember { mutableStateOf("") }
+    var authRegisterMode by remember { mutableStateOf(false) }
 
     AlertDialog(
         onDismissRequest = { if (!isLoggingIn) onDismiss() },
@@ -2896,6 +3160,123 @@ private fun ProfileLoginDialog(
                 )
                 if (!activeProfile.soundCloudUrl.isNullOrBlank()) {
                     Text("SoundCloud: ${activeProfile.soundCloudUrl}", color = VioletBlackPalette.TextSubdued, fontSize = 11.sp)
+                }
+                Spacer(Modifier.height(12.dp))
+
+                // --- Реальный аккаунт (email + пароль, хранится на сервере) ---
+                if (authUser != null) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "Аккаунт: ${authUser?.email}",
+                                color = VioletBlackPalette.AccentSoft,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                "Выполнен вход • сессия восстанавливается автоматически",
+                                color = VioletBlackPalette.TextSubdued,
+                                fontSize = 10.sp
+                            )
+                        }
+                        TextButton(onClick = { vm.logoutAccount() }, enabled = !isAuthBusy) {
+                            Text("Выйти из аккаунта", color = VioletBlackPalette.ErrorColor, fontSize = 12.sp)
+                        }
+                    }
+                } else {
+                    Text(
+                        "Аккаунт (email + пароль):",
+                        color = VioletBlackPalette.TextSubdued,
+                        fontSize = 12.sp
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    OutlinedTextField(
+                        value = emailInput,
+                        onValueChange = { emailInput = it },
+                        label = { Text("Email") },
+                        singleLine = true,
+                        enabled = !isAuthBusy && !isLoggingIn,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Next),
+                        colors = violetFieldColors(),
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.Mail,
+                                contentDescription = null,
+                                tint = VioletBlackPalette.AccentSoft,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = passwordInput,
+                        onValueChange = { passwordInput = it },
+                        label = { Text("Пароль (минимум 8 символов)") },
+                        singleLine = true,
+                        enabled = !isAuthBusy && !isLoggingIn,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+                        colors = violetFieldColors(),
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.Lock,
+                                contentDescription = null,
+                                tint = VioletBlackPalette.AccentSoft,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        TextButton(
+                            onClick = { authRegisterMode = !authRegisterMode },
+                            enabled = !isAuthBusy && !isLoggingIn
+                        ) {
+                            Text(
+                                if (authRegisterMode) "Уже есть аккаунт? Войти" else "Нет аккаунта? Создать",
+                                color = VioletBlackPalette.AccentSoft,
+                                fontSize = 11.sp
+                            )
+                        }
+                        Button(
+                            onClick = {
+                                if (authRegisterMode) {
+                                    vm.registerAccount(
+                                        emailInput,
+                                        passwordInput,
+                                        emailInput.substringBefore("@").ifBlank { "Слушатель" }
+                                    ) { onDismiss() }
+                                } else {
+                                    vm.loginAccount(emailInput, passwordInput) { onDismiss() }
+                                }
+                            },
+                            enabled = !isAuthBusy && !isLoggingIn &&
+                                emailInput.isNotBlank() && passwordInput.length >= 8,
+                            colors = ButtonDefaults.buttonColors(containerColor = VioletBlackPalette.AccentPurple),
+                            shape = RoundedCornerShape(50),
+                            modifier = Modifier.padding(vertical = 4.dp)
+                        ) {
+                            if (isAuthBusy) {
+                                CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(14.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(if (authRegisterMode) "Создание..." else "Вход...")
+                            } else {
+                                Text(if (authRegisterMode) "Зарегистрироваться" else "Войти в аккаунт")
+                            }
+                        }
+                    }
                 }
                 Spacer(Modifier.height(12.dp))
 
@@ -2933,6 +3314,15 @@ private fun ProfileLoginDialog(
                     label = { Text("Твоё имя / ник") },
                     singleLine = true,
                     enabled = !isLoggingIn,
+                    colors = violetFieldColors(),
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.Person,
+                            contentDescription = null,
+                            tint = VioletBlackPalette.AccentSoft,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    },
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -2944,6 +3334,15 @@ private fun ProfileLoginDialog(
                     placeholder = { Text("soundcloud.com/username") },
                     singleLine = true,
                     enabled = !isLoggingIn,
+                    colors = violetFieldColors(),
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.Cloud,
+                            contentDescription = null,
+                            tint = Color(0xFFFF5500),
+                            modifier = Modifier.size(18.dp)
+                        )
+                    },
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -2998,6 +3397,13 @@ private fun WidgetPickerDialog(
     onDismiss: () -> Unit,
     onSuppressFuture: () -> Unit
 ) {
+    // Плавное появление контента диалога (fadeIn + мягкий подъём + scale)
+    var entered by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { entered = true }
+    val enterAlpha by animateFloatAsState(if (entered) 1f else 0f, tween(240), label = "wpAlpha")
+    val enterY by animateFloatAsState(if (entered) 0f else 40f, tween(300, easing = FastOutSlowInEasing), label = "wpY")
+    val enterScale by animateFloatAsState(if (entered) 1f else 0.94f, tween(300, easing = FastOutSlowInEasing), label = "wpScale")
+
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
@@ -3006,6 +3412,12 @@ private fun WidgetPickerDialog(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 18.dp)
+                .graphicsLayer {
+                    alpha = enterAlpha
+                    translationY = enterY
+                    scaleX = enterScale
+                    scaleY = enterScale
+                }
                 .shadow(24.dp, RoundedCornerShape(30.dp))
                 .clip(RoundedCornerShape(30.dp))
                 .background(
@@ -3443,6 +3855,56 @@ private fun AddToPlaylistDialog(
     )
 }
 
+/// Единая палитра полей ввода для всех вторичных экранов (импорт, аккаунт):
+/// фокус — акцентный цвет темы, фон — полупрозрачная карточка, рамка — мягкий акцент.
+@Composable
+private fun violetFieldColors() = OutlinedTextFieldDefaults.colors(
+    focusedBorderColor = VioletBlackPalette.AccentPurple,
+    unfocusedBorderColor = VioletBlackPalette.AccentSoft.copy(alpha = 0.28f),
+    focusedLabelColor = VioletBlackPalette.AccentSoft,
+    unfocusedLabelColor = VioletBlackPalette.TextSubdued,
+    focusedTextColor = VioletBlackPalette.TextPrimary,
+    unfocusedTextColor = VioletBlackPalette.TextPrimary,
+    cursorColor = VioletBlackPalette.AccentSoft,
+    focusedContainerColor = VioletBlackPalette.BgCard.copy(alpha = 0.40f),
+    unfocusedContainerColor = VioletBlackPalette.BgCard.copy(alpha = 0.25f),
+    disabledBorderColor = VioletBlackPalette.TextSubdued.copy(alpha = 0.20f),
+    disabledLabelColor = VioletBlackPalette.TextSubdued.copy(alpha = 0.55f),
+    disabledTextColor = VioletBlackPalette.TextSubdued,
+    disabledContainerColor = VioletBlackPalette.BgCard.copy(alpha = 0.15f)
+)
+
+/// Чип-бейдж сервиса (SoundCloud / Spotify) в диалогах импорта
+@Composable
+private fun ServiceBadgeChip(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    accent: Color
+) {
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(50))
+            .background(accent.copy(alpha = 0.14f))
+            .border(1.dp, accent.copy(alpha = 0.45f), RoundedCornerShape(50))
+            .padding(horizontal = 10.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = accent,
+            modifier = Modifier.size(13.dp)
+        )
+        Spacer(Modifier.width(5.dp))
+        Text(
+            label,
+            color = VioletBlackPalette.TextPrimary,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold
+        )
+    }
+}
+
 @Composable
 private fun SpotifyImportDialog(
     isImporting: Boolean,
@@ -3457,27 +3919,71 @@ private fun SpotifyImportDialog(
         containerColor = VioletBlackPalette.BgElevated,
         shape = RoundedCornerShape(24.dp),
         title = {
-            Text(
-                "Импорт: SoundCloud и Spotify",
-                color = VioletBlackPalette.TextPrimary,
-                fontWeight = FontWeight.Bold,
-                fontSize = 18.sp
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(RoundedCornerShape(11.dp))
+                        .background(
+                            Brush.linearGradient(
+                                listOf(VioletBlackPalette.ShimmerA, VioletBlackPalette.ShimmerD)
+                            )
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.FileDownload,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    "Импорт треков",
+                    color = VioletBlackPalette.TextPrimary,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 18.sp
+                )
+            }
         },
         text = {
             Column {
                 Text(
                     "Вставь ссылку на плейлист, профиль, лайки или трек из SoundCloud или Spotify — либо список песен (Исполнитель - Название).",
                     color = VioletBlackPalette.TextSubdued,
-                    fontSize = 12.sp
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp
                 )
                 Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ServiceBadgeChip(
+                        label = "SoundCloud",
+                        icon = Icons.Rounded.Cloud,
+                        accent = Color(0xFFFF5500)
+                    )
+                    ServiceBadgeChip(
+                        label = "Spotify",
+                        icon = Icons.Rounded.LibraryMusic,
+                        accent = Color(0xFF1DB954)
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
                 OutlinedTextField(
                     value = playlistName,
                     onValueChange = { playlistName = it },
                     label = { Text("Название плейлиста (необязательно)") },
                     singleLine = true,
                     enabled = !isImporting,
+                    colors = violetFieldColors(),
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.QueueMusic,
+                            contentDescription = null,
+                            tint = VioletBlackPalette.AccentSoft,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    },
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -3489,12 +3995,14 @@ private fun SpotifyImportDialog(
                         Text(
                             "https://soundcloud.com/username/likes\nhttps://open.spotify.com/playlist/...\nили Miyagi - Captain",
                             color = VioletBlackPalette.TextSubdued.copy(alpha = 0.6f),
-                            fontSize = 12.sp
+                            fontSize = 12.sp,
+                            lineHeight = 16.sp
                         )
                     },
                     minLines = 3,
                     maxLines = 5,
                     enabled = !isImporting,
+                    colors = violetFieldColors(),
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -3504,14 +4012,26 @@ private fun SpotifyImportDialog(
             Button(
                 onClick = { onImport(inputText, playlistName) },
                 enabled = !isImporting && inputText.isNotBlank(),
-                colors = ButtonDefaults.buttonColors(containerColor = VioletBlackPalette.AccentPurple),
-                shape = RoundedCornerShape(50)
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = VioletBlackPalette.AccentPurple,
+                    disabledContainerColor = VioletBlackPalette.BgCard,
+                    disabledContentColor = VioletBlackPalette.TextSubdued
+                ),
+                shape = RoundedCornerShape(50),
+                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp)
             ) {
                 if (isImporting) {
                     CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(8.dp))
                     Text("Загрузка...")
                 } else {
+                    Icon(
+                        imageVector = Icons.Rounded.Download,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
                     Text("Импортировать")
                 }
             }
@@ -3582,7 +4102,8 @@ private fun AudioSettingsScreen(vm: PlayerViewModel) {
                 ) {
                     listOf(
                         Triple(AppColorTheme.VIOLET, VioletObsidianPalette.bgMain, listOf(VioletObsidianPalette.shimmerA, VioletObsidianPalette.shimmerD)),
-                        Triple(AppColorTheme.BLACK_BLUE, BlueObsidianPalette.bgMain, listOf(BlueObsidianPalette.shimmerA, BlueObsidianPalette.shimmerD))
+                        Triple(AppColorTheme.BLACK_BLUE, BlueObsidianPalette.bgMain, listOf(BlueObsidianPalette.shimmerA, BlueObsidianPalette.shimmerD)),
+                        Triple(AppColorTheme.ZULU, ZuluPalette.bgMain, listOf(ZuluPalette.shimmerB, ZuluPalette.shimmerD))
                     ).forEach { (themeObj, bgCol, gradColors) ->
                         val active = glass.themeId == themeObj.id
                         val cardScale by animateFloatAsState(
@@ -3727,9 +4248,11 @@ private fun AudioSettingsScreen(vm: PlayerViewModel) {
                     Text("Прозрачность", color = VioletBlackPalette.TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                     Text("${(glass.transparency * 100f).roundToInt()}%", color = VioletBlackPalette.AccentSoft, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                 }
+                var dragTransparency by remember { mutableStateOf(glass.transparency) }
                 Slider(
-                    value = glass.transparency,
-                    onValueChange = { vm.setGlassTransparency(it) },
+                    value = dragTransparency,
+                    onValueChange = { dragTransparency = it; vm.setGlassTransparency(it) },
+                    onValueChangeFinished = { vm.commitGlassTransparency() },
                     valueRange = 0.05f..0.90f,
                     colors = SliderDefaults.colors(
                         thumbColor = Color.White,
@@ -3746,9 +4269,11 @@ private fun AudioSettingsScreen(vm: PlayerViewModel) {
                     Text("Размытость", color = VioletBlackPalette.TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                     Text("${glass.blurDp.roundToInt()} dp", color = VioletBlackPalette.AccentSoft, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                 }
+                var dragBlurDp by remember { mutableStateOf(glass.blurDp) }
                 Slider(
-                    value = glass.blurDp,
-                    onValueChange = { vm.setGlassBlurDp(it) },
+                    value = dragBlurDp,
+                    onValueChange = { dragBlurDp = it; vm.setGlassBlurDp(it) },
+                    onValueChangeFinished = { vm.commitGlassBlurDp() },
                     valueRange = 0f..72f,
                     colors = SliderDefaults.colors(
                         thumbColor = Color.White,
@@ -3835,6 +4360,54 @@ private fun AudioSettingsScreen(vm: PlayerViewModel) {
                     uncheckedTrackColor = VioletBlackPalette.ProgressTrack
                 )
             )
+        }
+
+        Spacer(Modifier.height(14.dp))
+
+        // Выбор качества аудио (Низкое / Среднее / Высокое / Максимальное)
+        val audioQuality by vm.audioQuality.collectAsState()
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(20.dp))
+                .background(glass.cardColor(VioletBlackPalette.GlassBase, minAlpha = 0.28f))
+                .border(1.dp, Color(0x2AFFFFFF), RoundedCornerShape(20.dp))
+                .padding(16.dp)
+        ) {
+            Text(
+                "Качество аудио",
+                color = VioletBlackPalette.TextPrimary,
+                fontWeight = FontWeight.Bold,
+                fontSize = 15.sp
+            )
+            Spacer(Modifier.height(3.dp))
+            Text(
+                audioQuality.hint,
+                color = VioletBlackPalette.TextSubdued,
+                fontSize = 12.sp
+            )
+            Spacer(Modifier.height(12.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                AudioQuality.entries.forEach { q ->
+                    val selected = q == audioQuality
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (selected) VioletBlackPalette.AccentPurple else VioletBlackPalette.BgCard)
+                            .clickable { vm.setAudioQuality(q) }
+                            .padding(vertical = 9.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            q.label,
+                            color = if (selected) Color.White else VioletBlackPalette.TextSubdued,
+                            fontSize = 11.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                        )
+                    }
+                }
+            }
         }
 
         Spacer(Modifier.height(14.dp))
@@ -4108,12 +4681,18 @@ private fun FloatingMiniPlayer(
                         .size(22.dp)
                 )
             } else {
+                val miniPlayPress = rememberPressScale()
                 Box(
                     modifier = Modifier
                         .size(36.dp)
+                        .then(miniPlayPress.second)
                         .clip(CircleShape)
                         .background(VioletBlackPalette.AccentPurple)
-                        .clickable(onClick = onTogglePlay),
+                        .clickable(
+                            interactionSource = miniPlayPress.first,
+                            indication = null,
+                            onClick = onTogglePlay
+                        ),
                     contentAlignment = Alignment.Center
                 ) {
                     AnimatedContent(
@@ -4126,7 +4705,7 @@ private fun FloatingMiniPlayer(
                     ) { playing ->
                         Icon(
                             imageVector = if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                            contentDescription = null,
+                            contentDescription = if (playing) "Пауза" else "Играть",
                             tint = Color.White,
                             modifier = Modifier.size(22.dp)
                         )
@@ -4178,11 +4757,12 @@ private fun FullAppPlayerScreen(
     val isLoadingLyrics by vm.isLoadingLyrics.collectAsState()
     val lyricOffsetMs by vm.lyricOffsetMs.collectAsState()
     val lyricSpeed by vm.lyricSpeed.collectAsState()
+    val lyricSpeedIsAuto by vm.lyricSpeedIsAuto.collectAsState()
     val activeCanvasClip by vm.canvasClip.collectAsState()
     val repeatOne by vm.repeatOne.collectAsState()
     val playbackSpeed by vm.playbackSpeed.collectAsState()
     val playbackPitchShift by vm.playbackPitchShift.collectAsState()
-    var showSpeedControls by remember { mutableStateOf(false) }
+    var showSpeedControls by rememberSaveable { mutableStateOf(false) }
     val loopA by vm.loopA.collectAsState()
     val loopB by vm.loopB.collectAsState()
     val favorites by vm.favorites.collectAsState()
@@ -4396,13 +4976,13 @@ private fun FullAppPlayerScreen(
                         IconButton(onClick = { vm.downloadTrack(track) }, modifier = Modifier.size(36.dp)) {
                             when {
                                 isDownloading -> CircularProgressIndicator(color = VioletBlackPalette.AccentSoft, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
-                                !track.downloadedUri.isNullOrBlank() -> Icon(Icons.Rounded.DownloadDone, contentDescription = null, tint = VioletBlackPalette.AccentSoft, modifier = Modifier.size(20.dp))
-                                else -> Icon(Icons.Rounded.Download, contentDescription = null, tint = VioletBlackPalette.TextPrimary, modifier = Modifier.size(20.dp))
+                                !track.downloadedUri.isNullOrBlank() -> Icon(Icons.Rounded.DownloadDone, contentDescription = "Трек скачан", tint = VioletBlackPalette.AccentSoft, modifier = Modifier.size(20.dp))
+                                else -> Icon(Icons.Rounded.Download, contentDescription = "Скачать трек", tint = VioletBlackPalette.TextPrimary, modifier = Modifier.size(20.dp))
                             }
                         }
                     }
                     IconButton(onClick = onAddToPlaylist, modifier = Modifier.size(36.dp)) {
-                        Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, contentDescription = null, tint = VioletBlackPalette.TextPrimary, modifier = Modifier.size(20.dp))
+                        Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, contentDescription = "Добавить в плейлист", tint = VioletBlackPalette.TextPrimary, modifier = Modifier.size(20.dp))
                     }
                     AnimatedFavoriteButton(
                         trackKey = "full_${track.id}",
@@ -4486,8 +5066,11 @@ private fun FullAppPlayerScreen(
                             positionMs = posMs,
                             lyricOffsetMs = lyricOffsetMs,
                             lyricSpeed = lyricSpeed,
+                            lyricSpeedIsAuto = lyricSpeedIsAuto,
+                            playbackSpeed = playbackSpeed,
                             onSeek = { rawLineTimeMs ->
-                                val targetMs = ((rawLineTimeMs - lyricOffsetMs) / lyricSpeed.coerceAtLeast(0.5f))
+                                val leadMs = (120f * lyricSpeed.coerceAtLeast(0.1f) * playbackSpeed.coerceAtLeast(0.1f)).toLong()
+                                val targetMs = ((rawLineTimeMs - lyricOffsetMs - leadMs) / lyricSpeed.coerceAtLeast(0.5f))
                                     .toLong()
                                     .coerceAtLeast(0L)
                                 vm.seekTo(targetMs)
@@ -4666,12 +5249,14 @@ private fun FullAppPlayerScreen(
                 }
 
                 IconButton(onClick = { vm.skipPrevious() }, modifier = Modifier.size(52.dp)) {
-                    Icon(Icons.Rounded.SkipPrevious, contentDescription = null, tint = VioletBlackPalette.TextPrimary, modifier = Modifier.size(38.dp))
+                    Icon(Icons.Rounded.SkipPrevious, contentDescription = "Предыдущий трек", tint = VioletBlackPalette.TextPrimary, modifier = Modifier.size(38.dp))
                 }
 
+                val mainPlayPress = rememberPressScale()
                 Box(
                     modifier = Modifier
                         .size(72.dp)
+                        .then(mainPlayPress.second)
                         .shadow(18.dp, CircleShape)
                         .clip(CircleShape)
                         .background(
@@ -4679,7 +5264,11 @@ private fun FullAppPlayerScreen(
                                 listOf(VioletBlackPalette.AccentSoft, VioletBlackPalette.AccentPurple)
                             )
                         )
-                        .clickable { vm.togglePlayPause() },
+                        .clickable(
+                            interactionSource = mainPlayPress.first,
+                            indication = null,
+                            onClick = { vm.togglePlayPause() }
+                        ),
                     contentAlignment = Alignment.Center
                 ) {
                     AnimatedContent(
@@ -4692,7 +5281,7 @@ private fun FullAppPlayerScreen(
                     ) { playing ->
                         Icon(
                             imageVector = if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                            contentDescription = null,
+                            contentDescription = if (playing) "Пауза" else "Играть",
                             tint = Color.White,
                             modifier = Modifier.size(40.dp)
                         )
@@ -4700,70 +5289,18 @@ private fun FullAppPlayerScreen(
                 }
 
                 IconButton(onClick = { vm.skipNext() }, modifier = Modifier.size(52.dp)) {
-                    Icon(Icons.Rounded.SkipNext, contentDescription = null, tint = VioletBlackPalette.TextPrimary, modifier = Modifier.size(38.dp))
+                    Icon(Icons.Rounded.SkipNext, contentDescription = "Следующий трек", tint = VioletBlackPalette.TextPrimary, modifier = Modifier.size(38.dp))
                 }
 
                 IconButton(onClick = { vm.toggleRepeatOne() }) {
                     Icon(
                         imageVector = Icons.Rounded.RepeatOne,
-                        contentDescription = null,
+                        contentDescription = if (repeatOne) "Повтор трека включён" else "Повтор трека выключен",
                         tint = if (repeatOne) VioletBlackPalette.AccentSoft else VioletBlackPalette.TextSubdued
                     )
                 }
             }
             Spacer(Modifier.height(12.dp))
-        }
-    }
-}
-
-@Composable
-private fun SpicyLyricsView(
-    lyrics: List<LyricLine>,
-    isLoading: Boolean,
-    positionMs: Long,
-    onSeek: (Long) -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val listState = rememberLazyListState()
-    val activeIdx = remember(lyrics, positionMs) {
-        if (lyrics.isEmpty() || lyrics.first().timeMs < 0) -1
-        else lyrics.indexOfLast { it.timeMs <= positionMs + 150L }
-    }
-
-    LaunchedEffect(activeIdx) {
-        if (activeIdx >= 0) {
-            listState.animateScrollToItem((activeIdx - 2).coerceAtLeast(0))
-        }
-    }
-
-    Box(modifier = modifier, contentAlignment = Alignment.Center) {
-        when {
-            isLoading -> CircularProgressIndicator(color = VioletBlackPalette.AccentSoft)
-            lyrics.isEmpty() -> Text("Текст песни не найден", color = VioletBlackPalette.TextSubdued)
-            else -> {
-                LazyColumn(
-                    state = listState,
-                    verticalArrangement = Arrangement.spacedBy(16.dp),
-                    contentPadding = PaddingValues(vertical = 28.dp),
-                    modifier = Modifier.fillMaxSize()
-                ) {
-                    itemsIndexed(lyrics) { idx, line ->
-                        val active = idx == activeIdx
-                        Text(
-                            text = line.text,
-                            color = if (active) Color.White else VioletBlackPalette.TextSubdued.copy(alpha = 0.45f),
-                            fontSize = if (active) 24.sp else 17.sp,
-                            fontWeight = if (active) FontWeight.ExtraBold else FontWeight.Medium,
-                            lineHeight = 30.sp,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable(enabled = line.timeMs >= 0) {
-                                    if (line.timeMs >= 0) onSeek(line.timeMs)
-                                }
-                        )
-                    }
-                }
-            }
         }
     }
 }
@@ -4778,6 +5315,8 @@ private fun KaraokeLyricsView(
     positionMs: Long,
     lyricOffsetMs: Long,
     lyricSpeed: Float,
+    lyricSpeedIsAuto: Boolean,
+    playbackSpeed: Float,
     onSeek: (Long) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -4787,10 +5326,17 @@ private fun KaraokeLyricsView(
     var useSideSweep by remember { mutableStateOf(uiPrefs.getBoolean("lyrics_sweep_side", false)) }
     val listState = rememberLazyListState()
     val hasSynced = remember(lyrics) { lyrics.any { it.timeMs >= 0 } }
+    // Компенсация задержки вывода звука: она измеряется в реальном времени,
+    // а позиция/тайминги текста — во времени контента, поэтому умножаем на скорость
+    val latencyLeadMs = (120f * lyricSpeed.coerceAtLeast(0.1f) * playbackSpeed.coerceAtLeast(0.1f)).toLong()
 
     // Display-vsync (120+ FPS on 120Hz screens) interpolated clock + tempo scaling + latency compensation
     val latestPositionMs by rememberUpdatedState(positionMs)
     val latestIsPlaying by rememberUpdatedState(isPlaying)
+    // ExoPlayer отдаёт позицию в «времени контента», а на 1.5x/2x она растёт
+    // быстрее реального времени. Без учёта скорости интерполяция отставала
+    // и строка подсвечивалась с запозданием (а на slowdown — убегала вперёд)
+    val latestPlaybackSpeed by rememberUpdatedState(playbackSpeed.coerceIn(0.25f, 4f))
     var smoothPosMs by remember(track.id) { mutableLongStateOf(positionMs) }
 
     LaunchedEffect(track.id) {
@@ -4807,7 +5353,10 @@ private fun KaraokeLyricsView(
                     anchorNanos = frameNanos
                 }
                 smoothPosMs = if (latestIsPlaying) {
-                    val elapsedMs = ((frameNanos - anchorNanos) / 1_000_000L).coerceIn(0L, 140L)
+                    val rate = latestPlaybackSpeed
+                    val elapsedMs = (((frameNanos - anchorNanos) / 1_000_000f) * rate)
+                        .toLong()
+                        .coerceIn(0L, (140f * rate).toLong())
                     anchorPosition + elapsedMs
                 } else {
                     anchorPosition = reported
@@ -4818,11 +5367,11 @@ private fun KaraokeLyricsView(
         }
     }
 
-    val activeIdx by remember(lyrics, hasSynced, lyricOffsetMs, lyricSpeed) {
+    val activeIdx by remember(lyrics, hasSynced, lyricOffsetMs, lyricSpeed, latencyLeadMs) {
         derivedStateOf {
             if (!hasSynced) -1
             else {
-                val t = ((smoothPosMs * lyricSpeed).toLong() + lyricOffsetMs + (120f * lyricSpeed).toLong()).coerceAtLeast(0L)
+                val t = ((smoothPosMs * lyricSpeed).toLong() + lyricOffsetMs + latencyLeadMs).coerceAtLeast(0L)
                 lyrics.indexOfLast { it.timeMs <= t }
             }
         }
@@ -4837,16 +5386,8 @@ private fun KaraokeLyricsView(
         }
     }
 
-    val infinite = rememberInfiniteTransition(label = "karaokeGroove")
-    val eqPhase by infinite.animateFloat(
-        initialValue = 0f,
-        targetValue = 6.283f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1400, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "eqPhase"
-    )
+    // Stage 3: «живой» groove мини-баров — только во время взаимодействия, в покое замирает
+    val eqPhase = rememberMotionPhase(1400, "karaokeGroove")
 
     Column(modifier = modifier) {
         // Frosted cover header showing sharp thumbnail, sync nudge controls & dancing mini-bars
@@ -4871,10 +5412,16 @@ private fun KaraokeLyricsView(
             Spacer(Modifier.width(10.dp))
             Column(modifier = Modifier.weight(1f)) {
                 val speedText = remember(lyricSpeed) {
-                    String.format(java.util.Locale.US, "%.2fx", lyricSpeed)
+                    String.format(java.util.Locale.US, "%.3f", lyricSpeed)
+                        .trimEnd('0')
+                        .trimEnd('.') + "x"
                 }
                 Text(
-                    text = if (kotlin.math.abs(lyricSpeed - 1.0f) >= 0.02f) "Текст песни • $speedText" else "Текст песни",
+                    text = when {
+                        kotlin.math.abs(lyricSpeed - 1.0f) < 0.0025f -> "Текст песни"
+                        lyricSpeedIsAuto -> "Текст песни • авто $speedText"
+                        else -> "Текст песни • $speedText"
+                    },
                     color = VioletBlackPalette.AccentSoft,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold
@@ -4955,46 +5502,141 @@ private fun KaraokeLyricsView(
                 lyrics.isEmpty() -> Text("Текст песни не найден", color = VioletBlackPalette.TextSubdued)
                 else -> {
                     val hasDuetSides = remember(lyrics) { lyrics.any { it.speakerSide == 1 } }
-                    LazyColumn(
-                        state = listState,
-                        verticalArrangement = Arrangement.spacedBy(20.dp),
-                        contentPadding = PaddingValues(top = 48.dp, bottom = 140.dp),
-                        modifier = Modifier.fillMaxSize()
-                    ) {
-                        itemsIndexed(lyrics) { idx, line ->
-                            val isActive = idx == activeIdx
-                            val isRightSinger = hasDuetSides && line.speakerSide == 1
-                            val nextLineTimeMs = lyrics.getOrNull(idx + 1)?.timeMs?.takeIf { it > line.timeMs }
-                                ?: (line.timeMs + 3400L)
 
-                            Box(
-                                contentAlignment = if (isRightSinger) Alignment.CenterEnd else Alignment.CenterStart,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .clickable(enabled = line.timeMs >= 0) {
-                                        if (line.timeMs >= 0) onSeek(line.timeMs)
+                    // ── Индикатор пре-интро: три точки заполняются по очереди с лёгким
+                    //    подскоком вверх и уступают место тексту в момент первой строки.
+                    //    Управляется чисто позицией воспроизведения: при перемотке назад
+                    //    показывается снова, при паузе до старта — ждёт запуска. ──
+                    val firstLineMs = remember(lyrics) { lyrics.firstOrNull { it.timeMs >= 0 }?.timeMs ?: -1L }
+                    val needsIntro = hasSynced && firstLineMs > 300L
+                    val inIntroWindow by remember(lyrics, hasSynced, lyricOffsetMs, lyricSpeed, latencyLeadMs) {
+                        derivedStateOf {
+                            if (!needsIntro) false
+                            else {
+                                // Та же формула эффективного времени, что и у activeIdx — рассинхрона нет
+                                val eff = ((smoothPosMs * lyricSpeed).toLong() + lyricOffsetMs + latencyLeadMs).coerceAtLeast(0L)
+                                eff < firstLineMs
+                            }
+                        }
+                    }
+                    val showIntro = needsIntro && inIntroWindow
+                    val introFill = remember { Animatable(0f) }
+                    // Заполнение идёт, пока идёт интро; при повторном входе (перемотка назад) — заново
+                    LaunchedEffect(showIntro, track.id) {
+                        if (showIntro) {
+                            introFill.snapTo(0f)
+                            introFill.animateTo(1f, animationSpec = tween(1700, easing = LinearEasing))
+                        }
+                    }
+                    // Плавный crossfade «точки → текст» без AnimatedVisibility (альфа-анимация надёжнее резолвится)
+                    val listAlpha by animateFloatAsState(
+                        targetValue = if (showIntro) 0f else 1f,
+                        animationSpec = tween(durationMillis = if (showIntro) 220 else 550),
+                        label = "lyricsListFade"
+                    )
+                    val dotsAlpha by animateFloatAsState(
+                        targetValue = if (showIntro) 1f else 0f,
+                        animationSpec = tween(durationMillis = if (showIntro) 260 else 380),
+                        label = "introDotsFade"
+                    )
+
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        LazyColumn(
+                            state = listState,
+                            verticalArrangement = Arrangement.spacedBy(20.dp),
+                            contentPadding = PaddingValues(top = 48.dp, bottom = 140.dp),
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .alpha(listAlpha)
+                        ) {
+                                itemsIndexed(lyrics, key = { _, line -> "${line.timeMs}_${line.text}" }) { idx, line ->
+                                    val isActive = idx == activeIdx
+                                    val isRightSinger = hasDuetSides && line.speakerSide == 1
+                                    val nextLineTimeMs = lyrics.getOrNull(idx + 1)?.timeMs?.takeIf { it > line.timeMs }
+                                        ?: (line.timeMs + 3400L)
+
+                                    Box(
+                                        contentAlignment = if (isRightSinger) Alignment.CenterEnd else Alignment.CenterStart,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(14.dp))
+                                            // Во время интро-точек список скрыт (alpha=0) —
+                                            // невидимые строки не должны ловить тапы/seek
+                                            .clickable(enabled = line.timeMs >= 0 && !showIntro) {
+                                                if (line.timeMs >= 0) onSeek(line.timeMs)
+                                            }
+                                            .padding(
+                                                start = if (isRightSinger) 40.dp else 2.dp,
+                                                end = if (hasDuetSides && !isRightSinger) 40.dp else 2.dp,
+                                                top = 4.dp,
+                                                bottom = 4.dp
+                                            )
+                                    ) {
+                                        KaraokeLineContent(
+                                            line = line,
+                                            idx = idx,
+                                            activeIdx = activeIdx,
+                                            hasSynced = hasSynced,
+                                            isActive = isActive,
+                                            isRightSinger = isRightSinger,
+                                            useSideSweep = useSideSweep,
+                                            nextLineTimeMs = nextLineTimeMs,
+                                            lyricOffsetMs = lyricOffsetMs,
+                                            lyricSpeed = lyricSpeed,
+                                            lyricLatencyMs = latencyLeadMs,
+                                            getSmoothPosMs = { smoothPosMs }
+                                        )
                                     }
-                                    .padding(
-                                        start = if (isRightSinger) 40.dp else 2.dp,
-                                        end = if (hasDuetSides && !isRightSinger) 40.dp else 2.dp,
-                                        top = 4.dp,
-                                        bottom = 4.dp
-                                    )
+                                }
+                            }
+
+                        // Три точки интро: заполняются по очереди с мягким подскоком вверх,
+                        // затем плавно гаснут, уступая место тексту (кроссфейд по альфе)
+                        if (dotsAlpha > 0.01f) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .alpha(dotsAlpha),
+                                contentAlignment = Alignment.Center
                             ) {
-                                KaraokeLineContent(
-                                    line = line,
-                                    idx = idx,
-                                    activeIdx = activeIdx,
-                                    hasSynced = hasSynced,
-                                    isActive = isActive,
-                                    isRightSinger = isRightSinger,
-                                    useSideSweep = useSideSweep,
-                                    nextLineTimeMs = nextLineTimeMs,
-                                    lyricOffsetMs = lyricOffsetMs,
-                                    lyricSpeed = lyricSpeed,
-                                    getSmoothPosMs = { smoothPosMs }
-                                )
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(18.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    (0..2).forEach { i ->
+                                        // Доля заполнения i-й точки: 0 → 1 в своей трети общей анимации
+                                        val fill = ((introFill.value * 3f) - i).coerceIn(0f, 1f)
+                                        Box(
+                                            contentAlignment = Alignment.Center,
+                                            modifier = Modifier
+                                                .size(30.dp)
+                                                // Мягкий подскок вверх по мере заполнения (синусоида: вверх и обратно)
+                                                .offset(y = -(kotlin.math.sin(PI * fill) * 9f).dp)
+                                        ) {
+                                            // Кольцо-контур точки
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(13.dp)
+                                                    .clip(CircleShape)
+                                                    .border(1.6.dp, Color(0x59FFFFFF), CircleShape)
+                                            )
+                                            // Внутренняя фиолетовая «шайба», растущая при заполнении
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(13.dp * fill)
+                                                    .clip(CircleShape)
+                                                    .background(
+                                                        Brush.radialGradient(
+                                                            listOf(
+                                                                VioletBlackPalette.AccentSoft,
+                                                                VioletBlackPalette.AccentPurple
+                                                            )
+                                                        )
+                                                    )
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -5017,6 +5659,7 @@ private fun KaraokeLineContent(
     nextLineTimeMs: Long,
     lyricOffsetMs: Long,
     lyricSpeed: Float,
+    lyricLatencyMs: Long,
     getSmoothPosMs: () -> Long
 ) {
     val textAlign = if (isRightSinger) TextAlign.End else TextAlign.Start
@@ -5104,6 +5747,7 @@ private fun KaraokeLineContent(
                     wordEndMs = wordEndMs,
                     lyricOffsetMs = lyricOffsetMs,
                     lyricSpeed = lyricSpeed,
+                    lyricLatencyMs = lyricLatencyMs,
                     getSmoothPosMs = getSmoothPosMs
                 )
             }
@@ -5112,8 +5756,8 @@ private fun KaraokeLineContent(
     }
 
     // Активная строка («Сверху» или без слов): проявление чёткости и белого свечения
-    val leadMs = (120f * lyricSpeed).toLong()
-    val tNow by remember(lyricOffsetMs, lyricSpeed) {
+    val leadMs = lyricLatencyMs
+    val tNow by remember(lyricOffsetMs, lyricSpeed, leadMs) {
         derivedStateOf {
             ((getSmoothPosMs() * lyricSpeed).toLong() + lyricOffsetMs + leadMs).coerceAtLeast(0L)
         }
@@ -5210,10 +5854,11 @@ private fun KaraokeHorizontalWord(
     wordEndMs: Long,
     lyricOffsetMs: Long,
     lyricSpeed: Float,
+    lyricLatencyMs: Long,
     getSmoothPosMs: () -> Long
 ) {
-    val leadMs = (120f * lyricSpeed).toLong()
-    val tNow by remember(lyricOffsetMs, lyricSpeed) {
+    val leadMs = lyricLatencyMs
+    val tNow by remember(lyricOffsetMs, lyricSpeed, leadMs) {
         derivedStateOf {
             ((getSmoothPosMs() * lyricSpeed).toLong() + lyricOffsetMs + leadMs).coerceAtLeast(0L)
         }

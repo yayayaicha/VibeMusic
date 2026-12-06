@@ -28,17 +28,19 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:ellipsize="end"
+            android:fontFamily="sans-serif-black"
+            android:letterSpacing="-0.01"
             android:maxLines="1"
             android:text="VibeMusic"
             android:textColor="#F5F3FF"
-            android:textSize="14sp"
-            android:textStyle="bold" />
+            android:textSize="14sp" />
 
         <TextView
             android:id="@+id/widget_mini_artist"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:ellipsize="end"
+            android:fontFamily="sans-serif-medium"
             android:maxLines="1"
             android:text="Нажми для запуска"
             android:textColor="#A8A0B8"

@@ -8,6 +8,7 @@ import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
 import com.violetmusic.app.model.Track
@@ -32,8 +33,67 @@ class TrackDownloader(
         .callTimeout(0, TimeUnit.MILLISECONDS)
         .build()
 
+    private val pendingPurgeDone = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /**
+     * Удаляет записи MediaStore с IS_PENDING=1 в Music/VioletMusic, созданные
+     * больше суток назад. Такие «хвосты» остаются, если приложение убили
+     * посреди скачивания: файла в галерее нет, а место он занимает.
+     */
+    private fun purgeStalePendingMedia() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        if (!pendingPurgeDone.compareAndSet(false, true)) return
+        runCatching {
+            val resolver = context.contentResolver
+            val collection = MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
+            val cutoffSec = System.currentTimeMillis() / 1000L - 24L * 60L * 60L
+            val selection = "${MediaStore.Audio.Media.IS_PENDING}=1" +
+                " AND ${MediaStore.Audio.Media.DATE_ADDED} < ?" +
+                " AND ${MediaStore.Audio.Media.RELATIVE_PATH} LIKE ?"
+            val selectionArgs = arrayOf(
+                cutoffSec.toString(),
+                "${Environment.DIRECTORY_MUSIC}/VioletMusic%"
+            )
+            val projection = arrayOf(MediaStore.Audio.Media._ID)
+            val cursor = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val queryArgs = Bundle().apply {
+                    putString(android.content.ContentResolver.QUERY_ARG_SQL_SELECTION, selection)
+                    putStringArray(android.content.ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, selectionArgs)
+                    // По умолчанию запросы скрывают pending-записи
+                    putInt(MediaStore.QUERY_ARG_MATCH_PENDING, MediaStore.MATCH_INCLUDE)
+                }
+                resolver.query(collection, projection, queryArgs, null)
+            } else {
+                null // на Android 10 системный фильтр pending не обойти — пропускаем
+            }
+            cursor?.use { c ->
+                val idCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
+                while (c.moveToNext()) {
+                    val uri = android.content.ContentUris.withAppendedId(collection, c.getLong(idCol))
+                    // Чужую/уже удалённую запись не тронем: SecurityException глушим
+                    runCatching { resolver.delete(uri, null, null) }
+                }
+            }
+        }
+    }
+
     suspend fun downloadMaxQuality(track: Track): Track = withContext(Dispatchers.IO) {
         if (track.isLocal) return@withContext track
+
+        // Осиротевшие «недокачанные» записи MediaStore (процесс убили посреди
+        // записи) не видны в галерее, но занимают место. Чистим один раз за
+        // процесс и только записи старше суток — активную загрузку не тронем.
+        purgeStalePendingMedia()
+
+        // Проверка свободного места до старта: иначе ENOSPC прилетает посреди записи
+        val usable = try {
+            context.getExternalFilesDir(null)?.usableSpace ?: context.filesDir.usableSpace
+        } catch (_: Throwable) {
+            null
+        }
+        if (usable != null && usable < 40L * 1024 * 1024) {
+            throw IllegalStateException("Мало свободного места на устройстве (нужно ≥ 40 МБ)")
+        }
 
         val resolved = repo.resolveBestDownloadableStream(track)
         val streamUrl = resolved.streamUrl ?: throw IllegalStateException("Нет ссылки для скачивания")
@@ -95,12 +155,18 @@ class TrackDownloader(
             val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC), "VioletMusic")
             dir.mkdirs()
             val outFile = File(dir, fileName)
-            FileOutputStream(outFile).use { out ->
-                if (isHls) {
-                    downloadHlsToStream(streamUrl, out)
-                } else {
-                    downloadDirectToStream(streamUrl, out)
+            try {
+                FileOutputStream(outFile).use { out ->
+                    if (isHls) {
+                        downloadHlsToStream(streamUrl, out)
+                    } else {
+                        downloadDirectToStream(streamUrl, out)
+                    }
                 }
+            } catch (e: Throwable) {
+                // Не оставляем обрезанный файл на диске (pre-Android 10)
+                runCatching { outFile.delete() }
+                throw e
             }
             Uri.fromFile(outFile)
         }
@@ -121,9 +187,24 @@ class TrackDownloader(
         val req = Request.Builder().url(url).build()
         dlClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code}")
-            resp.body?.byteStream()?.use { input ->
-                input.copyTo(out, bufferSize = 16384)
-            } ?: throw IllegalStateException("Пустой ответ сервера")
+            val body = resp.body ?: throw IllegalStateException("Пустой ответ сервера")
+            // Content-Length сравниваем только когда сервер его прислал и OkHttp
+            // не распаковывал gzip (в этом случае длина = -1): так обрыв связи
+            // не превратится в «успешно скачанный» обрезанный файл
+            val expected = body.contentLength()
+            body.byteStream().use { input ->
+                var written = 0L
+                val buf = ByteArray(16384)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    out.write(buf, 0, n)
+                    written += n
+                }
+                if (expected > 0 && written != expected) {
+                    throw IllegalStateException("Загрузка оборвалась: $written из $expected байт")
+                }
+            }
         }
     }
 
@@ -167,6 +248,16 @@ class TrackDownloader(
         }
 
         if (mediaUrls.isEmpty()) throw IllegalStateException("Пустой HLS-поток")
+
+        // Шифрованные AES-128 сегменты не умеем дешифровать: лучше явная ошибка,
+        // чем запись неиграбельного файла, который потом числится «скачанным»
+        val encrypted = playlistText.lines().any { line ->
+            val l = line.trim()
+            l.startsWith("#EXT-X-KEY:") && !l.contains("METHOD=NONE", ignoreCase = true)
+        }
+        if (encrypted) {
+            throw IllegalStateException("Зашифрованный HLS-поток не поддерживается для скачивания")
+        }
 
         // Ремультиплексируем fMP4-сегменты в полноценный M4A с moov-таблицей (без потери качества и с полной перемоткой)
         val initBytes = initUrl?.let { downloadSegmentWithRetry(it) }

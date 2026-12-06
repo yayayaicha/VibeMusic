@@ -6,6 +6,7 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
 import android.provider.MediaStore
+import com.violetmusic.app.model.AudioQuality
 import com.violetmusic.app.model.CanvasClip
 import com.violetmusic.app.model.Track
 import kotlinx.coroutines.Dispatchers
@@ -30,6 +31,16 @@ import java.util.concurrent.TimeUnit
 
 class MusicRepository(private val context: Context) {
     private val prefs = context.getSharedPreferences("violet_music_prefs", Context.MODE_PRIVATE)
+    private val storePrefs = context.getSharedPreferences("violet_music_store_v2", Context.MODE_PRIVATE)
+
+    /** Текущий пользовательский выбор качества аудио (Настройки → «Качество аудио»). */
+    val audioQuality: AudioQuality
+        get() = AudioQuality.fromId(storePrefs.getString("audio_quality", null))
+
+    /** Сбрасывает кэш стримов — вызывать при смене качества, чтобы старые URL не использовались. */
+    fun clearStreamCache() {
+        streamCache.clear()
+    }
 
     val sharedHttp: OkHttpClient = OkHttpClient.Builder()
         .connectionPool(ConnectionPool(10, 5, TimeUnit.MINUTES))
@@ -55,6 +66,22 @@ class MusicRepository(private val context: Context) {
     private val streamCache = ConcurrentHashMap<String, CachedStream>()
     private val canvasCache = ConcurrentHashMap<String, CanvasClip>()
     private val canvasMissCache = ConcurrentHashMap<String, Long>()
+
+    /**
+     * Ограничивает размер оптимизационного кэша: сначала выбрасывает истёкшие записи,
+     * если всё ещё oversized — очищает целиком (кэш — только оптимизация, переполнение
+     * медлило бы процесс на длинных сессиях).
+     */
+    private fun <V> trimCache(cache: ConcurrentHashMap<*, V>, maxEntries: Int, expiryOf: (V) -> Long?) {
+        if (cache.size <= maxEntries) return
+        val now = System.currentTimeMillis()
+        val it = cache.entries.iterator()
+        while (it.hasNext()) {
+            val exp = expiryOf(it.next().value)
+            if (exp != null && exp < now) it.remove()
+        }
+        if (cache.size > maxEntries) cache.clear()
+    }
 
     suspend fun preWarmConnections() = withContext(Dispatchers.IO) {
         if (!isNetworkAvailable()) return@withContext
@@ -180,6 +207,7 @@ class MusicRepository(private val context: Context) {
 
         if (transcodings != null) {
             transcodingCache[id] = transcodings
+            trimCache(transcodingCache, 200) { null }
         }
 
         val plays = obj.optLong("playback_count", 0L)
@@ -624,6 +652,7 @@ class MusicRepository(private val context: Context) {
                     formatInfo = "Импорт"
                 )
             }
+            .distinctBy { it.artist.lowercase() + "|" + it.title.lowercase() }
         if (parsed.isEmpty()) throw IllegalArgumentException("Список треков пуст")
         val hydratedText = hydrateCovers(parsed)
         "Список" to hydratedText
@@ -756,9 +785,11 @@ class MusicRepository(private val context: Context) {
     suspend fun resolveStream(
         track: Track,
         forceFresh: Boolean = false,
-        bypassUnseekableOffline: Boolean = false
+        bypassUnseekableOffline: Boolean = false,
+        forceMaxQuality: Boolean = false
     ): Track = withContext(Dispatchers.IO) {
         if (track.isLocal) return@withContext track
+        val quality = if (forceMaxQuality) AudioQuality.MAX else audioQuality
         val netOnline = isNetworkAvailable()
         val isLegacyBrokenHlsDownload = track.formatInfo.contains("HLS", ignoreCase = true)
         if (!forceFresh && !bypassUnseekableOffline && isUriReadable(track.downloadedUri) && (!isLegacyBrokenHlsDownload || !netOnline)) {
@@ -773,7 +804,7 @@ class MusicRepository(private val context: Context) {
 
         val now = System.currentTimeMillis()
         if (!forceFresh) {
-            streamCache[track.id]?.let { cached ->
+            streamCache["${track.id}_${quality.name}"]?.let { cached ->
                 if (cached.expiresAtMs > now) {
                     return@withContext track.copy(streamUrl = cached.url, formatInfo = cached.format)
                 }
@@ -787,11 +818,33 @@ class MusicRepository(private val context: Context) {
 
         val src = track.sourceUrl ?: throw IllegalStateException("Нет ссылки на трек")
 
-        if (src.startsWith("scsearch://")) {
-            return@withContext resolveSmartAcrossSources(track, src.removePrefix("scsearch://").trim(), preferHighestBitrate = false, now = now)
+        try {
+            if (src.startsWith("scsearch://")) {
+                return@withContext resolveSmartAcrossSources(track, src.removePrefix("scsearch://").trim(), preferHighestBitrate = forceMaxQuality, now = now, quality = quality)
+            }
+            // Direct SoundCloud track transcoding (fetch /tracks?ids= if cache missed after app restart)
+            resolveStreamFromNetwork(track, now, quality, forceMaxQuality)
+        } catch (e: Throwable) {
+            // Отмена корутины — НЕ сетевая ошибка: при быстром переключении треков
+            // старый playJob отменяется внутри resolveStream; fallback не должен
+            // «воскрешать» старый трек локальным файлом — пробрасываем отмену выше.
+            if (e is java.util.concurrent.CancellationException) throw e
+            // Страховка: сетевое резолв упал (просроченный токен SoundCloud, блок региона и т.п.),
+            // но трек скачан — играем локальный файл вместо ошибки.
+            if (isUriReadable(track.downloadedUri)) {
+                return@withContext track.copy(streamUrl = track.downloadedUri)
+            }
+            throw e
         }
+    }
 
-        // Direct SoundCloud track transcoding (fetch /tracks?ids= if cache missed after app restart)
+    private suspend fun resolveStreamFromNetwork(
+        track: Track,
+        now: Long,
+        quality: AudioQuality,
+        preferMaxQuality: Boolean
+    ): Track = withContext(Dispatchers.IO) {
+        val src = track.sourceUrl ?: throw IllegalStateException("Нет ссылки на трек")
         var transcodings = transcodingCache[track.id]
         if ((transcodings == null || transcodings.length() == 0) && track.id.startsWith("sc_")) {
             val numericId = track.id.removePrefix("sc_").toLongOrNull()
@@ -805,6 +858,7 @@ class MusicRepository(private val context: Context) {
                     val fetchedTc = obj?.optJSONObject("media")?.optJSONArray("transcodings")
                     if (fetchedTc != null && fetchedTc.length() > 0) {
                         transcodingCache[track.id] = fetchedTc
+                        trimCache(transcodingCache, 200) { null }
                         transcodings = fetchedTc
                     }
                 } catch (_: Throwable) {
@@ -814,9 +868,10 @@ class MusicRepository(private val context: Context) {
         if (transcodings != null && transcodings.length() > 0) {
             try {
                 // Prefer HLS (.m3u8) for streaming playback so ExoPlayer seeks cleanly by chunk timestamp instead of VBR byte-guessing
-                val resolved = resolveFromTranscodings(transcodings, preferProgressive = false)
+                val resolved = resolveFromTranscodings(transcodings, preferProgressive = false, quality = quality)
                 if (resolved != null) {
-                    streamCache[track.id] = CachedStream(resolved.first, resolved.second, now + 8 * 60 * 1000L)
+                    streamCache["${track.id}_${quality.name}"] = CachedStream(resolved.first, resolved.second, now + 8 * 60 * 1000L)
+                    trimCache(streamCache, 400) { it.expiresAtMs }
                     return@withContext track.copy(streamUrl = resolved.first, formatInfo = resolved.second)
                 }
             } catch (_: Throwable) {
@@ -826,10 +881,11 @@ class MusicRepository(private val context: Context) {
         // Fallback via NewPipe SoundCloud
         try {
             val info = StreamInfo.getInfo(ServiceList.SoundCloud, src)
-            val bestAudio = pickBestNewPipeAudio(info.audioStreams)
+            val bestAudio = pickBestNewPipeAudio(info.audioStreams, quality)
             if (bestAudio != null) {
                 val fmt = "SoundCloud • ${bestAudio.averageBitrate} kbps"
-                streamCache[track.id] = CachedStream(bestAudio.content, fmt, now + 8 * 60 * 1000L)
+                streamCache["${track.id}_${quality.name}"] = CachedStream(bestAudio.content, fmt, now + 8 * 60 * 1000L)
+                trimCache(streamCache, 400) { it.expiresAtMs }
                 return@withContext track.copy(streamUrl = bestAudio.content, formatInfo = fmt)
             }
         } catch (_: Throwable) {
@@ -838,9 +894,9 @@ class MusicRepository(private val context: Context) {
         // Last resort: smart search by title/artist, then title alone
         val fallbackQuery = SmartTrackMatcher.cleanQuery(track.artist, track.title)
         try {
-            return@withContext resolveSmartAcrossSources(track, fallbackQuery, preferHighestBitrate = false, now = now)
+            return@withContext resolveSmartAcrossSources(track, fallbackQuery, preferHighestBitrate = preferMaxQuality, now = now, quality = quality)
         } catch (_: Throwable) {
-            return@withContext resolveSmartAcrossSources(track, track.title.trim(), preferHighestBitrate = false, now = now)
+            return@withContext resolveSmartAcrossSources(track, track.title.trim(), preferHighestBitrate = preferMaxQuality, now = now, quality = quality)
         }
     }
 
@@ -849,7 +905,7 @@ class MusicRepository(private val context: Context) {
         // If we already have a concrete SoundCloud / Audius track ID, resolve it directly first!
         if (track.id.startsWith("sc_") || track.id.startsWith("au_")) {
             try {
-                return@withContext resolveStream(track, forceFresh = true)
+                return@withContext resolveStream(track, forceFresh = true, forceMaxQuality = true)
             } catch (_: Throwable) {
             }
         }
@@ -859,12 +915,12 @@ class MusicRepository(private val context: Context) {
             SmartTrackMatcher.cleanQuery(track.artist, track.title)
         }
         try {
-            return@withContext resolveSmartAcrossSources(track, q, preferHighestBitrate = true, now = now)
+            return@withContext resolveSmartAcrossSources(track, q, preferHighestBitrate = true, now = now, quality = AudioQuality.MAX)
         } catch (_: Throwable) {
             try {
-                return@withContext resolveSmartAcrossSources(track, track.title.trim(), preferHighestBitrate = true, now = now)
+                return@withContext resolveSmartAcrossSources(track, track.title.trim(), preferHighestBitrate = true, now = now, quality = AudioQuality.MAX)
             } catch (_: Throwable) {
-                return@withContext resolveStream(track, forceFresh = true)
+                return@withContext resolveStream(track, forceFresh = true, forceMaxQuality = true)
             }
         }
     }
@@ -873,7 +929,8 @@ class MusicRepository(private val context: Context) {
         track: Track,
         query: String,
         preferHighestBitrate: Boolean,
-        now: Long
+        now: Long,
+        quality: AudioQuality
     ): Track = coroutineScope {
         val scDeferred = async {
             try { searchSoundCloudApi(query, limit = 15) } catch (_: Throwable) { emptyList() }
@@ -888,7 +945,13 @@ class MusicRepository(private val context: Context) {
         // If downloading in max quality, prefer Audius 320kbps MP3 if strong title/artist match exists
         if (preferHighestBitrate && audiusCandidates.isNotEmpty()) {
             val topAu = audiusCandidates.first()
-            if (topAu.title.contains(track.title.take(5), ignoreCase = true) && !topAu.streamUrl.isNullOrBlank()) {
+            // contains("") у пустого/короткого названия всегда true → играл бы ЧУЖОЙ трек;
+            // требует как минимум 3 значимых символа названия
+            val titleProbe = track.title.trim().take(5)
+            if (titleProbe.length >= 3 &&
+                topAu.title.contains(titleProbe, ignoreCase = true) &&
+                !topAu.streamUrl.isNullOrBlank()
+            ) {
                 return@coroutineScope track.copy(
                     streamUrl = topAu.streamUrl,
                     artworkUrl = track.artworkUrl ?: topAu.artworkUrl,
@@ -902,9 +965,10 @@ class MusicRepository(private val context: Context) {
         for (cand in scCandidates.take(4)) {
             val tc = transcodingCache[cand.id] ?: continue
             try {
-                val resolved = resolveFromTranscodings(tc, preferProgressive = false)
+                val resolved = resolveFromTranscodings(tc, preferProgressive = false, quality = quality)
                 if (resolved != null) {
-                    streamCache[track.id] = CachedStream(resolved.first, resolved.second, now + 8 * 60 * 1000L)
+                    streamCache["${track.id}_${quality.name}"] = CachedStream(resolved.first, resolved.second, now + 8 * 60 * 1000L)
+                    trimCache(streamCache, 400) { it.expiresAtMs }
                     return@coroutineScope track.copy(
                         streamUrl = resolved.first,
                         artworkUrl = track.artworkUrl ?: cand.artworkUrl,
@@ -919,7 +983,8 @@ class MusicRepository(private val context: Context) {
 
         // Fallback to Audius 320kbps MP3
         audiusCandidates.firstOrNull { !it.streamUrl.isNullOrBlank() }?.let { au ->
-            streamCache[track.id] = CachedStream(au.streamUrl!!, au.formatInfo, now + 8 * 60 * 1000L)
+            streamCache["${track.id}_${quality.name}"] = CachedStream(au.streamUrl!!, au.formatInfo, now + 8 * 60 * 1000L)
+            trimCache(streamCache, 400) { it.expiresAtMs }
             return@coroutineScope track.copy(
                 streamUrl = au.streamUrl,
                 artworkUrl = track.artworkUrl ?: au.artworkUrl,
@@ -948,10 +1013,11 @@ class MusicRepository(private val context: Context) {
                 val bestYt = SmartTrackMatcher.rankCandidates(track.title, track.artist, track.durationMs, mapped).firstOrNull()
                 if (bestYt != null) {
                     val info = StreamInfo.getInfo(yt, bestYt.id)
-                    val audio = pickBestNewPipeAudio(info.audioStreams)
+                    val audio = pickBestNewPipeAudio(info.audioStreams, quality)
                     if (audio != null) {
                         val fmt = "YT • ${audio.averageBitrate} kbps"
-                        streamCache[track.id] = CachedStream(audio.content, fmt, now + 8 * 60 * 1000L)
+                        streamCache["${track.id}_${quality.name}"] = CachedStream(audio.content, fmt, now + 8 * 60 * 1000L)
+                        trimCache(streamCache, 400) { it.expiresAtMs }
                         track.copy(
                             streamUrl = audio.content,
                             artworkUrl = track.artworkUrl ?: bestYt.artworkUrl,
@@ -969,9 +1035,24 @@ class MusicRepository(private val context: Context) {
         throw IllegalStateException("Трек «$query» не найден ни на одном источнике")
     }
 
-    private fun pickBestNewPipeAudio(streams: List<org.schabi.newpipe.extractor.stream.AudioStream>) =
-        streams.filter { !it.content.isNullOrBlank() }
-            .maxWithOrNull(
+    private fun pickBestNewPipeAudio(
+        streams: List<org.schabi.newpipe.extractor.stream.AudioStream>,
+        quality: AudioQuality
+    ): org.schabi.newpipe.extractor.stream.AudioStream? {
+        val valid = streams.filter { !it.content.isNullOrBlank() }
+        if (valid.isEmpty()) return null
+        return when (quality) {
+            // Минимальный трафик: самый низкий битрейт
+            AudioQuality.LOW -> valid.minByOrNull { it.averageBitrate.coerceAtLeast(0) }
+            // Баланс: самый высокий битрейт в пределах ~160 кбит/с, иначе вообще любой
+            AudioQuality.MEDIUM -> valid.filter { it.averageBitrate in 1..160 }
+                .maxByOrNull { it.averageBitrate }
+                ?: valid.maxByOrNull { it.averageBitrate }
+            // Хороший битрейт без учёта codec-приоритета
+            AudioQuality.HIGH -> valid.filter { it.averageBitrate > 0 }
+                .maxByOrNull { it.averageBitrate } ?: valid.first()
+            // Прежнее поведение: opus > aac/mp4, затем максимальный битрейт
+            AudioQuality.MAX -> valid.maxWithOrNull(
                 compareBy<org.schabi.newpipe.extractor.stream.AudioStream> {
                     val c = it.codec.orEmpty().lowercase()
                     when {
@@ -981,8 +1062,14 @@ class MusicRepository(private val context: Context) {
                     }
                 }.thenBy { it.averageBitrate }
             )
+        }
+    }
 
-    private fun resolveFromTranscodings(transcodings: JSONArray, preferProgressive: Boolean): Pair<String, String>? {
+    private fun resolveFromTranscodings(
+        transcodings: JSONArray,
+        preferProgressive: Boolean,
+        quality: AudioQuality
+    ): Pair<String, String>? {
         val list = (0 until transcodings.length()).mapNotNull { transcodings.optJSONObject(it) }
             .filter { t ->
                 val proto = t.optJSONObject("format")?.optString("protocol", "").orEmpty()
@@ -1004,6 +1091,28 @@ class MusicRepository(private val context: Context) {
             if (preset.contains("mp3") && proto == "hls") score += 45
             if (preset.contains("abr") || mime == "audio/mpegurl") score -= 50
             if (mime.contains("opus") && proto == "hls") score -= 80
+            // Корректировки под пользовательский выбор качества (Настройки → «Качество аудио»)
+            val is64k = preset.contains("64") || mime.contains("opus")
+            when (quality) {
+                AudioQuality.LOW -> {
+                    if (is64k) score += 200
+                    if (preset.contains("aac_160k")) score -= 150
+                    if (preset.contains("aac_96k")) score -= 60
+                }
+                AudioQuality.MEDIUM -> {
+                    if (preset.contains("aac_96k")) score += 40
+                    if (preset.contains("mp3")) score += 25
+                    if (is64k) score += 60
+                    if (preset.contains("aac_160k")) score -= 40
+                }
+                AudioQuality.HIGH -> {
+                    if (preset.contains("aac_160k")) score += 15
+                    if (is64k) score -= 60
+                }
+                AudioQuality.MAX -> {
+                    if (preset.contains("aac_160k")) score += 30
+                }
+            }
             score
         } ?: return null
 
@@ -1160,6 +1269,7 @@ class MusicRepository(private val context: Context) {
         }
         if (appleMotion != null) {
             canvasCache[cacheKey] = appleMotion
+            trimCache(canvasCache, 30) { null }
             return@withContext appleMotion
         }
 
@@ -1211,11 +1321,13 @@ class MusicRepository(private val context: Context) {
             }
             if (ytClip != null) {
                 canvasCache[cacheKey] = ytClip
+                trimCache(canvasCache, 30) { null }
                 return@withContext ytClip
             }
         }
 
         canvasMissCache[cacheKey] = System.currentTimeMillis()
+        trimCache(canvasMissCache, 200) { it }
         null
     }
 
@@ -1266,10 +1378,10 @@ class MusicRepository(private val context: Context) {
                     val id = cursor.getLong(idCol)
                     val contentUri = ContentUris.withAppendedId(uri, id)
                     val albumId = cursor.getLong(albumCol)
-                    val artUri = ContentUris.withAppendedId(
+                    val artUri = if (albumId > 0L) ContentUris.withAppendedId(
                         Uri.parse("content://media/external/audio/albumart"),
                         albumId
-                    ).toString()
+                    ).toString() else null
                     val mime = cursor.getString(mimeCol)?.substringAfter("/")?.uppercase() ?: "LOCAL"
 
                     list.add(

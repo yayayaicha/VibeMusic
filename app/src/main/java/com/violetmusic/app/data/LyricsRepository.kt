@@ -6,6 +6,8 @@ import com.violetmusic.app.model.LyricLine
 import com.violetmusic.app.model.LyricWord
 import com.violetmusic.app.model.LyricsLoadResult
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
@@ -231,9 +233,27 @@ class LyricsRepository(context: Context) {
             ratio in 1.18..1.55 && actualDurationMs > 20000L && lastLyricTimeMs > actualDurationMs + 9000L -> {
                 ratio.toFloat()
             }
+            // Симметрично ловим и замедленные треки без пометки в названии:
+            // исходник короче аудио, а текст в нём покрывает почти всю длину
+            ratio in 0.62..0.86 &&
+                originalDurationMs > 20000L &&
+                lastLyricTimeMs >= originalDurationMs * 0.8 &&
+                lastLyricTimeMs < actualDurationMs * 0.82 -> ratio.toFloat()
             else -> 1.0f
         }
-        return ((raw.coerceIn(0.55f, 1.80f) * 100f).roundToInt() / 100f)
+        var speed = raw.coerceIn(0.55f, 1.80f)
+        // «Ювелирная» поправка: последняя строка текста не должна уезжать за конец
+        // трека (частая история у спидап-версий с обрезанным аутро и у неточных
+        // длительностей в метаданных). Если расчётная скорость слишком мала,
+        // поднимаем её ровно настолько, чтобы последняя строка успела прозвучать.
+        if (lastLyricTimeMs > 0L && actualDurationMs > 20_000L) {
+            val floor = lastLyricTimeMs.toDouble() /
+                (actualDurationMs - 800L).coerceAtLeast(1L).toDouble()
+            if (floor > speed && floor <= 1.80) speed = floor.toFloat()
+        }
+        // Для авто-скорости держим тысячную точность: округление до сотых
+        // давало до ~секунды дрейфа к концу длинного трека
+        return (speed * 1000f).roundToInt() / 1000f
     }
 
     suspend fun fetchLyrics(title: String, artist: String, durationMs: Long = 0L): List<LyricLine> =
@@ -501,21 +521,42 @@ class LyricsRepository(context: Context) {
                 }
             }
 
-            // 4. Plain-text fallback: Lyrics.ovh (using clean + canonical artist/title)
-            if (bestResult == null && bestPlainLines == null) {
+            // 4. Plain-text fallback: Genius (полные оригинальные тексты) и Lyrics.ovh
+            //    опрашиваются параллельно — берётся самый полный вариант. Повторяем,
+            //    если plain-текст от LRCLIB явно обрезан для такой длительности трека.
+            val expectedPlainLines = when {
+                durationMs > 300000L -> 24
+                durationMs > 180000L -> 14
+                durationMs > 120000L -> 10
+                else -> 6
+            }
+            val existingPlain = bestPlainLines
+            val plainLooksTruncated = existingPlain != null &&
+                durationMs > 120000L &&
+                existingPlain.size * 2 < expectedPlainLines
+            if (bestResult == null && (bestPlainLines == null || plainLooksTruncated)) {
                 val artCand = canonicalMeta?.artist?.takeIf { it.isNotBlank() } ?: cleanArtist
                 val titleCand = canonicalMeta?.title?.takeIf { it.isNotBlank() } ?: cleanTitle
-                if (artCand.isNotBlank()) {
-                    bestPlainLines = fetchFromLyricsOvh(artCand, titleCand)
+                val (geniusLines, ovhLines) = coroutineScope {
+                    val geniusDeferred = async {
+                        if (artCand.isNotBlank() || titleCand.isNotBlank()) {
+                            fetchFromGenius(parsedQuery, canonicalMeta)
+                        } else null
+                    }
+                    val ovhDeferred = async {
+                        var r: List<LyricLine>? = null
+                        if (artCand.isNotBlank()) {
+                            r = fetchFromLyricsOvh(artCand, titleCand)
+                        }
+                        if (r == null && parsedQuery.allArtists.isNotEmpty() && parsedQuery.allArtists[0] != artCand) {
+                            r = fetchFromLyricsOvh(parsedQuery.allArtists[0], cleanTitle)
+                        }
+                        r
+                    }
+                    geniusDeferred.await() to ovhDeferred.await()
                 }
-                if (bestPlainLines == null && parsedQuery.allArtists.isNotEmpty() && parsedQuery.allArtists[0] != artCand) {
-                    bestPlainLines = fetchFromLyricsOvh(parsedQuery.allArtists[0], cleanTitle)
-                }
-            }
-
-            // 5. Fast Genius fallback if still missing
-            if (bestResult == null && bestPlainLines == null) {
-                bestPlainLines = fetchFromGenius(parsedQuery, canonicalMeta)
+                val plainCandidates = listOfNotNull(bestPlainLines, geniusLines, ovhLines)
+                bestPlainLines = plainCandidates.maxByOrNull { it.size }
             }
 
             // 6. Short-timeout NetEase fallback for synced .lrc
@@ -799,11 +840,25 @@ class LyricsRepository(context: Context) {
             chunks.joinToString("\n")
                 .lines()
                 .map { it.trim() }
-                .filter { it.isNotBlank() && !it.startsWith("See ") && !it.contains("Embed", ignoreCase = true) && !it.contains("Contributors", ignoreCase = true) }
+                .filter { it.isNotBlank() && !isGeniusFooterLine(it) }
                 .takeIf { it.size >= 3 }
         } catch (_: Throwable) {
             null
         }
+    }
+
+    /**
+     * Отсекает только технические строки футера Genius («See ... on Genius»,
+     * «Embed», «Contributors»), не трогая настоящие строки текста — раньше
+     * фильтру `startsWith("See ")` попадала любая реальная строка, начинающаяся
+     * с «See» (например, «See you later»), и текст терялся.
+     */
+    private fun isGeniusFooterLine(line: String): Boolean {
+        if (line.length > 90) return false
+        if (line.startsWith("See ") && line.contains("Genius", ignoreCase = true)) return true
+        if (line.equals("Embed", ignoreCase = true)) return true
+        if (line.contains("Contributors", ignoreCase = true)) return true
+        return false
     }
 
     private suspend fun fetchFromGenius(parsedQuery: ParsedTrackQuery, canonical: CanonicalMeta?): List<LyricLine>? {
@@ -1085,8 +1140,12 @@ class LyricsRepository(context: Context) {
         val sorted = rawEntries.sortedBy { it.first }
         if (sorted.isEmpty()) return emptyList()
 
+        // Дедупликация: несколько тегов с одинаковым временем ломают «следующий тайминг»
+        val deduped = sorted.distinctBy { it.first }
+        val finalEntries = if (deduped.isEmpty()) sorted else deduped
+
         // Extract inline voice tags (v1:, v2:, <v1>, etc.) across LRC lines
-        val entryCleanAndTag = sorted.map { (startMs, rawText) ->
+        val entryCleanAndTag = finalEntries.map { (startMs, rawText) ->
             val strippedForTag = rawText.replace(wordTagRegex, "$4").replace(Regex("\\s+"), " ").trim()
             val (tag, cleanedNoTag) = extractVoicePrefix(strippedForTag)
             Triple(startMs, if (tag != null) rawText.replaceFirst(voiceTagPrefixRegex, "$5").trim() else rawText, tag to cleanedNoTag)
@@ -1209,6 +1268,26 @@ class LyricsRepository(context: Context) {
             .put("origDurMs", result.originalDurationMs)
             .put("tempoMode", result.tempoMode)
             .put("lines", arr)
-        prefs.edit().putString(key, root.toString()).apply()
+
+        // Ограничиваем число кэшированных текстов: SharedPreferences держит весь XML
+        // в памяти, а без лимита кэш рос бесконечно на длинных сессиях
+        val edit = prefs.edit().putString(key, root.toString())
+        val index = try {
+            JSONArray(prefs.getString("lyr_cache_index", null) ?: "[]")
+        } catch (_: Throwable) {
+            JSONArray()
+        }
+        val keys = (0 until index.length())
+            .mapNotNull { index.optString(it).takeIf { k -> k.isNotBlank() } }
+            .toMutableList()
+        if (key !in keys) keys.add(key)
+        else keys.remove(key) // move to end: не вытесняем только что записанный
+        while (keys.size > 350) {
+            edit.remove(keys.removeAt(0))
+        }
+        val newIndex = JSONArray()
+        keys.forEach { newIndex.put(it) }
+        edit.putString("lyr_cache_index", newIndex.toString())
+        edit.apply()
     }
 }

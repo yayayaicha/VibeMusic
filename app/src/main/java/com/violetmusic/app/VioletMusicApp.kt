@@ -2,6 +2,7 @@ package com.violetmusic.app
 
 import android.app.Application
 import com.violetmusic.app.audio.AudioEngineManager
+import com.violetmusic.app.data.AuthRepository
 import com.violetmusic.app.data.LyricsRepository
 import com.violetmusic.app.data.MusicRepository
 import com.violetmusic.app.data.OkHttpDownloader
@@ -29,6 +30,8 @@ class VioletMusicApp : Application() {
         private set
     lateinit var trackDownloader: TrackDownloader
         private set
+    lateinit var authRepository: AuthRepository
+        private set
 
     override fun onCreate() {
         super.onCreate()
@@ -39,6 +42,7 @@ class VioletMusicApp : Application() {
         lyricsRepository = LyricsRepository(this)
         recommendationEngine = RecommendationEngine(musicRepository, store)
         trackDownloader = TrackDownloader(this, musicRepository.sharedHttp, musicRepository)
+        authRepository = AuthRepository(this)
 
         appScope.launch {
             musicRepository.preWarmConnections()

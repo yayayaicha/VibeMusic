@@ -30,6 +30,11 @@ import com.google.common.collect.ImmutableList
 import com.violetmusic.app.R
 import com.violetmusic.app.VioletMusicApp
 import com.violetmusic.app.widget.WidgetActions
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import java.util.concurrent.CopyOnWriteArraySet
 
 object MusicNotificationBridge {
@@ -98,6 +103,12 @@ class MusicService : MediaSessionService() {
     private lateinit var player: ExoPlayer
     private lateinit var forwardingPlayer: VibeForwardingPlayer
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    @Volatile
+    private var isDestroyed = false
+
+    /** Потребитель команд виджета/уведомления: живёт вместе с сервисом, а не с UI. */
+    private val cmdScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var pendingAttachRunnable: Runnable? = null
 
     private inner class VibeForwardingPlayer(base: Player) : ForwardingPlayer(base) {
@@ -137,9 +148,11 @@ class MusicService : MediaSessionService() {
             }
         }
 
-        override fun hasPreviousMediaItem(): Boolean = true
+        override fun hasPreviousMediaItem(): Boolean =
+            WidgetActions.queueSnapshot.isNotEmpty()
 
-        override fun hasNextMediaItem(): Boolean = true
+        override fun hasNextMediaItem(): Boolean =
+            WidgetActions.queueSnapshot.size > 1
 
         override fun seekToPrevious() {
             if (currentPosition > 3500L) {
@@ -232,6 +245,7 @@ class MusicService : MediaSessionService() {
                 player.volume = 0.99f
             }
             val runnable = Runnable {
+                if (isDestroyed) return@Runnable
                 if (player.isPlaying && player.playbackState == Player.STATE_READY) {
                     player.volume = 1.0f
                     val sessionId = player.audioSessionId
@@ -284,11 +298,54 @@ class MusicService : MediaSessionService() {
 
         forwardingPlayer = VibeForwardingPlayer(player)
         mediaSession = MediaSession.Builder(this, forwardingPlayer).build()
+
+        // Единственный постоянный потребитель команд виджета/уведомления.
+        // Если жива ViewModel (UI открыт) — команду исполняет она; иначе headless-fallback ниже.
+        // Раньше подписчик был только в viewModelScope: с уходом Activity кнопки
+        // ▶/⏸/⏭/⏮ на виджетах и в шторке молчали.
+        cmdScope.launch {
+            WidgetActions.commandFlow.collect { action ->
+                val handler = WidgetActions.uiHandler
+                if (handler != null) {
+                    handler(action)
+                } else {
+                    handleHeadlessCommand(action)
+                }
+            }
+        }
+    }
+
+    private fun handleHeadlessCommand(action: String) {
+        val session = mediaSession ?: return
+        val p = session.player
+        when (action) {
+            WidgetActions.ACTION_TOGGLE_PLAY -> {
+                if (p.isPlaying) p.pause() else p.play()
+            }
+            WidgetActions.ACTION_NEXT, WidgetActions.ACTION_PREV -> {
+                val q = WidgetActions.queueSnapshot
+                val curId = p.currentMediaItem?.mediaId
+                if (q.isEmpty() || curId == null) {
+                    // Нет снимка очереди — хотя бы переключаем play/pause
+                    if (p.isPlaying) p.pause() else p.play()
+                    return
+                }
+                val idx = q.indexOfFirst { it.mediaId == curId }.takeIf { it >= 0 } ?: 0
+                val next = if (action == WidgetActions.ACTION_NEXT) {
+                    (idx + 1) % q.size
+                } else {
+                    (idx - 1 + q.size) % q.size
+                }
+                p.setMediaItem(q[next])
+                p.prepare()
+                p.play()
+            }
+        }
     }
 
     fun applyArtworkBytes(trackId: String, artBytes: ByteArray?) {
         mainHandler.post {
-            if (!::forwardingPlayer.isInitialized) return@post
+            if (isDestroyed || !::forwardingPlayer.isInitialized) return@post
             val currentId = player.currentMediaItem?.mediaId
             if (currentId != null && currentId != trackId) return@post
             forwardingPlayer.overrideMediaId = trackId
@@ -300,6 +357,7 @@ class MusicService : MediaSessionService() {
 
     fun refreshNotificationTheme() {
         mainHandler.post {
+            if (isDestroyed) return@post
             mediaSession?.let { onUpdateNotification(it, player.playWhenReady) }
         }
     }
@@ -314,7 +372,9 @@ class MusicService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        isDestroyed = true
         MusicNotificationBridge.detach(this)
+        cmdScope.cancel()
         pendingAttachRunnable?.let { mainHandler.removeCallbacks(it) }
         (application as? VioletMusicApp)?.audioEngine?.release()
         mediaSession?.run {

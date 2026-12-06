@@ -12,10 +12,11 @@
         android:id="@+id/widget_wave_brand"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
+        android:fontFamily="sans-serif-black"
+        android:letterSpacing="0.03"
         android:text="VibeMusic"
         android:textColor="#C084FC"
-        android:textSize="11sp"
-        android:textStyle="bold" />
+        android:textSize="11sp" />
 
     <TextView
         android:id="@+id/widget_wave_track"
@@ -23,12 +24,12 @@
         android:layout_height="wrap_content"
         android:layout_marginTop="4dp"
         android:ellipsize="end"
+        android:fontFamily="sans-serif-medium"
         android:gravity="center"
         android:maxLines="1"
         android:text="Умная волна"
         android:textColor="#F5F3FF"
-        android:textSize="13sp"
-        android:textStyle="bold" />
+        android:textSize="13sp" />
 
     <LinearLayout
         android:id="@+id/widget_wave_play_btn"
@@ -42,10 +43,10 @@
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
+            android:fontFamily="sans-serif-medium"
             android:text="▶ Моя волна"
             android:textColor="#FFFFFF"
-            android:textSize="13sp"
-            android:textStyle="bold" />
+            android:textSize="13sp" />
     </LinearLayout>
 
     <TextView

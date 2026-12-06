@@ -31,27 +31,30 @@
                 android:id="@+id/widget_card_badge"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
+                android:fontFamily="sans-serif-black"
+                android:letterSpacing="0.03"
                 android:text="VibeMusic Hi-Fi"
                 android:textColor="#C084FC"
-                android:textSize="10sp"
-                android:textStyle="bold" />
+                android:textSize="10sp" />
 
             <TextView
                 android:id="@+id/widget_card_title"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:ellipsize="end"
+                android:fontFamily="sans-serif-black"
+                android:letterSpacing="-0.01"
                 android:maxLines="1"
                 android:text="Нет активного трека"
                 android:textColor="#F5F3FF"
-                android:textSize="16sp"
-                android:textStyle="bold" />
+                android:textSize="16sp" />
 
             <TextView
                 android:id="@+id/widget_card_artist"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:ellipsize="end"
+                android:fontFamily="sans-serif-medium"
                 android:maxLines="1"
                 android:text="Запусти волну или поиск"
                 android:textColor="#A8A0B8"
@@ -63,14 +66,14 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:background="@drawable/widget_pill_purple"
+            android:fontFamily="sans-serif-medium"
             android:paddingStart="10dp"
             android:paddingTop="6dp"
             android:paddingEnd="10dp"
             android:paddingBottom="6dp"
             android:text="Волна"
             android:textColor="#FFFFFF"
-            android:textSize="11sp"
-            android:textStyle="bold" />
+            android:textSize="11sp" />
     </LinearLayout>
 
     <TextView
@@ -85,8 +88,7 @@
         android:maxLines="2"
         android:text="♪ Живая строчка текста появится во время воспроизведения"
         android:textColor="#FFFFFFFF"
-        android:textSize="14sp"
-        android:textStyle="bold" />
+        android:textSize="14sp" />
 
     <LinearLayout
         android:layout_width="match_parent"

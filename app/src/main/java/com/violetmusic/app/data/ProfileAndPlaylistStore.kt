@@ -1,6 +1,7 @@
 package com.violetmusic.app.data
 
 import android.content.Context
+import com.violetmusic.app.model.AudioQuality
 import com.violetmusic.app.model.Track
 import com.violetmusic.app.model.UserPlaylist
 import com.violetmusic.app.model.UserProfile
@@ -9,6 +10,8 @@ import org.json.JSONObject
 import java.util.UUID
 
 class ProfileAndPlaylistStore(context: Context) {
+    /** Все мутации read-modify-write идут через этот лок: параллельные записи (downloadTrack vs downloadPlaylist, быстрые переключения треков) не должны терять данные */
+    private val writeLock = Any()
     private val prefs = context.getSharedPreferences("violet_music_store_v2", Context.MODE_PRIVATE)
     private val legacyPrefs = context.getSharedPreferences("violet_music_prefs", Context.MODE_PRIVATE)
 
@@ -33,6 +36,9 @@ class ProfileAndPlaylistStore(context: Context) {
                     )
                 }
             } catch (_: Throwable) {
+                // Повреждённый JSON не выбрасываем молча: сохраняем копию,
+                // чтобы данные можно было восстановить вручную
+                prefs.edit().putString("profiles_json_corrupted_backup", raw).apply()
                 emptyList()
             }
         } else {
@@ -59,17 +65,19 @@ class ProfileAndPlaylistStore(context: Context) {
     }
 
     private fun saveProfiles(profiles: List<UserProfile>) {
-        val arr = JSONArray()
-        profiles.forEach { p ->
-            arr.put(
-                JSONObject()
-                    .put("id", p.id)
-                    .put("displayName", p.displayName)
-                    .put("soundCloudUrl", p.soundCloudUrl ?: "")
-                    .put("avatarUrl", p.avatarUrl ?: "")
-            )
+        synchronized(writeLock) {
+            val arr = JSONArray()
+            profiles.forEach { p ->
+                arr.put(
+                    JSONObject()
+                        .put("id", p.id)
+                        .put("displayName", p.displayName)
+                        .put("soundCloudUrl", p.soundCloudUrl ?: "")
+                        .put("avatarUrl", p.avatarUrl ?: "")
+                )
+            }
+            prefs.edit().putString("profiles_json", arr.toString()).apply()
         }
-        prefs.edit().putString("profiles_json", arr.toString()).apply()
     }
 
     fun getActiveProfile(): UserProfile {
@@ -83,40 +91,44 @@ class ProfileAndPlaylistStore(context: Context) {
     }
 
     fun createOrLoginProfile(displayName: String, soundCloudUrl: String? = null, avatarUrl: String? = null): UserProfile {
-        val cleanName = displayName.trim().ifBlank { "Слушатель" }
-        val profiles = getProfiles().toMutableList()
-        val existing = profiles.indexOfFirst { it.displayName.equals(cleanName, ignoreCase = true) }
-        val profile = if (existing >= 0) {
-            val updated = profiles[existing].copy(
-                displayName = cleanName,
-                soundCloudUrl = soundCloudUrl?.takeIf { it.isNotBlank() } ?: profiles[existing].soundCloudUrl,
-                avatarUrl = avatarUrl?.takeIf { it.isNotBlank() } ?: profiles[existing].avatarUrl
-            )
-            profiles[existing] = updated
-            updated
-        } else {
-            val created = UserProfile(
-                id = "u_${UUID.randomUUID().toString().take(8)}",
-                displayName = cleanName,
-                soundCloudUrl = soundCloudUrl?.takeIf { it.isNotBlank() },
-                avatarUrl = avatarUrl?.takeIf { it.isNotBlank() }
-            )
-            profiles.add(created)
-            created
+        synchronized(writeLock) {
+            val cleanName = displayName.trim().ifBlank { "Слушатель" }
+            val profiles = getProfiles().toMutableList()
+            val existing = profiles.indexOfFirst { it.displayName.equals(cleanName, ignoreCase = true) }
+            val profile = if (existing >= 0) {
+                val updated = profiles[existing].copy(
+                    displayName = cleanName,
+                    soundCloudUrl = soundCloudUrl?.takeIf { it.isNotBlank() } ?: profiles[existing].soundCloudUrl,
+                    avatarUrl = avatarUrl?.takeIf { it.isNotBlank() } ?: profiles[existing].avatarUrl
+                )
+                profiles[existing] = updated
+                updated
+            } else {
+                val created = UserProfile(
+                    id = "u_${UUID.randomUUID().toString().take(8)}",
+                    displayName = cleanName,
+                    soundCloudUrl = soundCloudUrl?.takeIf { it.isNotBlank() },
+                    avatarUrl = avatarUrl?.takeIf { it.isNotBlank() }
+                )
+                profiles.add(created)
+                created
+            }
+            saveProfiles(profiles)
+            setActiveProfileId(profile.id)
+            return profile
         }
-        saveProfiles(profiles)
-        setActiveProfileId(profile.id)
-        return profile
     }
 
     fun logoutToGuest(): UserProfile {
-        val profiles = getProfiles()
-        val guest = profiles.firstOrNull { it.id == "default_user" }
-            ?: UserProfile("default_user", "Гость").also {
-                saveProfiles(listOf(it) + profiles)
-            }
-        setActiveProfileId(guest.id)
-        return guest
+        synchronized(writeLock) {
+            val profiles = getProfiles()
+            val guest = profiles.firstOrNull { it.id == "default_user" }
+                ?: UserProfile("default_user", "Гость").also {
+                    saveProfiles(listOf(it) + profiles)
+                }
+            setActiveProfileId(guest.id)
+            return guest
+        }
     }
 
     fun getFavorites(profileId: String = getActiveProfile().id): List<Track> {
@@ -125,23 +137,32 @@ class ProfileAndPlaylistStore(context: Context) {
     }
 
     fun saveFavorites(tracks: List<Track>, profileId: String = getActiveProfile().id) {
-        prefs.edit().putString("favorites_$profileId", encodeTracksJson(tracks).toString()).apply()
+        synchronized(writeLock) {
+            prefs.edit().putString("favorites_$profileId", encodeTracksJson(tracks).toString()).apply()
+        }
     }
 
     fun getPlaylists(profileId: String = getActiveProfile().id): List<UserPlaylist> {
         val raw = prefs.getString("playlists_$profileId", null) ?: return emptyList()
         return try {
             val arr = JSONArray(raw)
-            (0 until arr.length()).map { i ->
-                val o = arr.getJSONObject(i)
-                UserPlaylist(
-                    id = o.getString("id"),
-                    name = o.getString("name"),
-                    tracks = parseTracksJson(o.optJSONArray("tracks")?.toString() ?: "[]"),
-                    createdAt = o.optLong("createdAt", System.currentTimeMillis())
-                )
+            // Per-item разбор: один битый плейлист не опустошает весь список
+            (0 until arr.length()).mapNotNull { i ->
+                try {
+                    val o = arr.getJSONObject(i)
+                    UserPlaylist(
+                        id = o.optString("id").takeIf { it.isNotBlank() } ?: return@mapNotNull null,
+                        name = o.optString("name", "Без названия"),
+                        tracks = parseTracksJson(o.optJSONArray("tracks")?.toString() ?: "[]"),
+                        createdAt = o.optLong("createdAt", System.currentTimeMillis())
+                    )
+                } catch (_: Throwable) {
+                    null
+                }
             }
         } catch (_: Throwable) {
+            // Сохраняем копию повреждённого JSON для возможного восстановления
+            prefs.edit().putString("playlists_${profileId}_corrupted_backup", raw).apply()
             emptyList()
         }
     }
@@ -157,62 +178,90 @@ class ProfileAndPlaylistStore(context: Context) {
                     .put("tracks", encodeTracksJson(pl.tracks))
             )
         }
-        prefs.edit().putString("playlists_$profileId", arr.toString()).apply()
+        synchronized(writeLock) {
+            prefs.edit().putString("playlists_$profileId", arr.toString()).apply()
+        }
     }
 
     fun createPlaylist(name: String, initialTracks: List<Track> = emptyList()): UserPlaylist {
-        val clean = name.trim().ifBlank { "Мой плейлист" }
-        val list = getPlaylists().toMutableList()
-        val created = UserPlaylist(
-            id = "pl_${UUID.randomUUID().toString().take(8)}",
-            name = clean,
-            tracks = initialTracks.distinctBy { it.id }
-        )
-        list.add(0, created)
-        savePlaylists(list)
-        initialTracks.take(15).forEach { recordSignal(it, 2.5) }
-        return created
+        synchronized(writeLock) {
+            val clean = name.trim().ifBlank { "Мой плейлист" }
+            val list = getPlaylists().toMutableList()
+            // Дедупликация по имени: не плодим клонов «Phonk»/«Phonk» —
+            // сливаем треки в уже существующий плейлист с тем же именем
+            val existing = list.firstOrNull { it.name.equals(clean, ignoreCase = true) }
+            if (existing != null) {
+                val existingIds = existing.tracks.mapTo(HashSet()) { it.id }
+                val mergedTracks = existing.tracks + initialTracks.filter { it.id !in existingIds }
+                val merged = list.map { if (it.id == existing.id) it.copy(tracks = mergedTracks) else it }
+                savePlaylists(merged)
+                initialTracks.take(15).forEach { recordSignal(it, 2.5) }
+                return merged.first { it.id == existing.id }
+            }
+            val created = UserPlaylist(
+                id = "pl_${UUID.randomUUID().toString().take(8)}",
+                name = clean,
+                tracks = initialTracks.distinctBy { it.id }
+            )
+            list.add(0, created)
+            savePlaylists(list)
+            initialTracks.take(15).forEach { recordSignal(it, 2.5) }
+            return created
+        }
     }
 
     fun updatePlaylistTracks(playlistId: String, tracks: List<Track>): List<UserPlaylist> {
-        val updated = getPlaylists().map { if (it.id == playlistId) it.copy(tracks = tracks) else it }
-        savePlaylists(updated)
-        return updated
+        synchronized(writeLock) {
+            val updated = getPlaylists().map { if (it.id == playlistId) it.copy(tracks = tracks) else it }
+            savePlaylists(updated)
+            return updated
+        }
     }
 
     fun renamePlaylist(playlistId: String, newName: String): List<UserPlaylist> {
-        val clean = newName.trim()
-        if (clean.isEmpty()) return getPlaylists()
-        val updated = getPlaylists().map { if (it.id == playlistId) it.copy(name = clean) else it }
-        savePlaylists(updated)
-        return updated
+        synchronized(writeLock) {
+            val clean = newName.trim()
+            if (clean.isEmpty()) return getPlaylists()
+            // Если плейлист с таким именем уже есть (и это не тот же плейлист) — не создаём клон, оставляем как есть
+            val duplicate = getPlaylists().firstOrNull { it.id != playlistId && it.name.equals(clean, ignoreCase = true) }
+            if (duplicate != null) return getPlaylists()
+            val updated = getPlaylists().map { if (it.id == playlistId) it.copy(name = clean) else it }
+            savePlaylists(updated)
+            return updated
+        }
     }
 
     fun deletePlaylist(playlistId: String): List<UserPlaylist> {
-        val updated = getPlaylists().filterNot { it.id == playlistId }
-        savePlaylists(updated)
-        return updated
+        synchronized(writeLock) {
+            val updated = getPlaylists().filterNot { it.id == playlistId }
+            savePlaylists(updated)
+            return updated
+        }
     }
 
     fun addTrackToPlaylist(playlistId: String, track: Track): List<UserPlaylist> {
-        val updated = getPlaylists().map { pl ->
-            if (pl.id == playlistId && pl.tracks.none { it.id == track.id }) {
-                pl.copy(tracks = listOf(track) + pl.tracks)
-            } else {
-                pl
+        synchronized(writeLock) {
+            val updated = getPlaylists().map { pl ->
+                if (pl.id == playlistId && pl.tracks.none { it.id == track.id }) {
+                    pl.copy(tracks = listOf(track) + pl.tracks)
+                } else {
+                    pl
+                }
             }
+            savePlaylists(updated)
+            recordSignal(track, 3.0)
+            return updated
         }
-        savePlaylists(updated)
-        recordSignal(track, 3.0)
-        return updated
     }
 
     fun removeTrackFromPlaylist(playlistId: String, trackId: String): List<UserPlaylist> {
-        val updated = getPlaylists().map { pl ->
-            if (pl.id == playlistId) pl.copy(tracks = pl.tracks.filterNot { it.id == trackId }) else pl
+        synchronized(writeLock) {
+            val updated = getPlaylists().map { pl ->
+                if (pl.id == playlistId) pl.copy(tracks = pl.tracks.filterNot { it.id == trackId }) else pl
+            }
+            savePlaylists(updated)
+            return updated
         }
-        savePlaylists(updated)
-        return updated
     }
 
     fun consumeWidgetPromptOnLaunch(): Boolean {
@@ -258,33 +307,46 @@ class ProfileAndPlaylistStore(context: Context) {
         prefs.edit().putString("app_color_theme", themeId).apply()
     }
 
+    fun getAudioQuality(): AudioQuality =
+        AudioQuality.fromId(prefs.getString("audio_quality", null))
+
+    fun setAudioQuality(quality: AudioQuality) {
+        prefs.edit().putString("audio_quality", quality.id).apply()
+    }
+
     fun getDownloadedTracks(): List<Track> {
         val raw = prefs.getString("downloaded_tracks_json", null) ?: return emptyList()
         return parseTracksJson(raw).filter { !it.downloadedUri.isNullOrBlank() }
     }
 
     fun saveDownloadedTrack(track: Track): List<Track> {
-        val cur = getDownloadedTracks().toMutableList()
-        cur.removeAll { it.id == track.id }
-        cur.add(0, track)
-        prefs.edit().putString("downloaded_tracks_json", encodeTracksJson(cur).toString()).apply()
-        updateTrackDownloadAndArt(track)
-        return cur
+        synchronized(writeLock) {
+            val cur = getDownloadedTracks().toMutableList()
+            cur.removeAll { it.id == track.id }
+            cur.add(0, track)
+            prefs.edit().putString("downloaded_tracks_json", encodeTracksJson(cur).toString()).apply()
+            updateTrackDownloadAndArt(track)
+            return cur
+        }
     }
 
     fun removeDownloadedTrack(trackId: String): List<Track> {
-        val cur = getDownloadedTracks().filterNot { it.id == trackId }
-        prefs.edit().putString("downloaded_tracks_json", encodeTracksJson(cur).toString()).apply()
-        return cur
+        synchronized(writeLock) {
+            val cur = getDownloadedTracks().filterNot { it.id == trackId }
+            prefs.edit().putString("downloaded_tracks_json", encodeTracksJson(cur).toString()).apply()
+            return cur
+        }
     }
 
     fun updateTrackDownloadAndArt(track: Track) {
-        val favs = getFavorites().map { if (it.id == track.id) mergeTrack(it, track) else it }
-        saveFavorites(favs)
-        val pls = getPlaylists().map { pl ->
-            pl.copy(tracks = pl.tracks.map { if (it.id == track.id) mergeTrack(it, track) else it })
+        synchronized(writeLock) {
+            val favs = getFavorites().map { if (it.id == track.id) mergeTrack(it, track) else it }
+            saveFavorites(favs)
+            val pls = getPlaylists().map { pl ->
+                pl.copy(tracks = pl.tracks.map { if (it.id == track.id) mergeTrack(it, track) else it })
+            }
+            savePlaylists(pls)
         }
-        savePlaylists(pls)
     }
 
     private fun mergeTrack(old: Track, fresh: Track): Track = old.copy(
@@ -308,6 +370,12 @@ class ProfileAndPlaylistStore(context: Context) {
     }
 
     fun recordSignal(track: Track, weight: Double, isSkip: Boolean = false) {
+        synchronized(writeLock) {
+            recordSignalLocked(track, weight, isSkip)
+        }
+    }
+
+    private fun recordSignalLocked(track: Track, weight: Double, isSkip: Boolean) {
         val root = loadTasteJson()
         val artists = root.optJSONObject("artists") ?: JSONObject()
         val genres = root.optJSONObject("genres") ?: JSONObject()
@@ -357,12 +425,24 @@ class ProfileAndPlaylistStore(context: Context) {
             }
         }
 
-        root.put("artists", artists)
-        root.put("genres", genres)
-        root.put("tokens", tokens)
+        root.put("artists", pruneWeights(artists, 300))
+        root.put("genres", pruneWeights(genres, 150))
+        root.put("tokens", pruneWeights(tokens, 400))
         root.put("history", history)
         root.put("skipped", skipped)
         saveTasteJson(root)
+    }
+
+    /** Обрезка весов до top-N по абсолютному весу: taste-JSON не растёт бесконечно. */
+    private fun pruneWeights(obj: JSONObject, maxEntries: Int): JSONObject {
+        if (obj.length() <= maxEntries) return obj
+        val entries = obj.keys().asSequence()
+            .map { it to obj.optDouble(it, 0.0) }
+            .sortedByDescending { kotlin.math.abs(it.second) }
+            .take(maxEntries)
+        val pruned = JSONObject()
+        entries.forEach { (k, v) -> pruned.put(k, v) }
+        return pruned
     }
 
     fun getArtistWeights(): Map<String, Double> = jsonToDoubleMap(loadTasteJson().optJSONObject("artists"))
@@ -473,22 +553,29 @@ class ProfileAndPlaylistStore(context: Context) {
     private fun parseTracksJson(raw: String): List<Track> {
         return try {
             val arr = JSONArray(raw)
-            (0 until arr.length()).map { i ->
-                val o = arr.getJSONObject(i)
-                Track(
-                    id = o.getString("id"),
-                    title = o.getString("title"),
-                    artist = o.getString("artist"),
-                    artworkUrl = o.optString("artworkUrl").takeIf { it.isNotBlank() },
-                    durationMs = o.optLong("durationMs", 0L),
-                    streamUrl = if (o.optBoolean("isLocal", false)) o.optString("streamUrl").takeIf { it.isNotBlank() } else null,
-                    sourceUrl = o.optString("sourceUrl").takeIf { it.isNotBlank() },
-                    isLocal = o.optBoolean("isLocal", false),
-                    formatInfo = o.optString("formatInfo", ""),
-                    genre = o.optString("genre", ""),
-                    spotifyTrackId = o.optString("spotifyTrackId").takeIf { it.isNotBlank() },
-                    downloadedUri = o.optString("downloadedUri").takeIf { it.isNotBlank() }
-                )
+            // Per-item разбор: один битый/неполный трек НЕ должен опустошать
+            // весь список (раньше весь catch превращал результат в emptyList(),
+            // а следующий save() стирал данные навсегда)
+            (0 until arr.length()).mapNotNull { i ->
+                try {
+                    val o = arr.getJSONObject(i)
+                    Track(
+                        id = o.optString("id").takeIf { it.isNotBlank() } ?: return@mapNotNull null,
+                        title = o.optString("title", "Без названия"),
+                        artist = o.optString("artist", "Неизвестный исполнитель"),
+                        artworkUrl = o.optString("artworkUrl").takeIf { it.isNotBlank() },
+                        durationMs = o.optLong("durationMs", 0L),
+                        streamUrl = if (o.optBoolean("isLocal", false)) o.optString("streamUrl").takeIf { it.isNotBlank() } else null,
+                        sourceUrl = o.optString("sourceUrl").takeIf { it.isNotBlank() },
+                        isLocal = o.optBoolean("isLocal", false),
+                        formatInfo = o.optString("formatInfo", ""),
+                        genre = o.optString("genre", ""),
+                        spotifyTrackId = o.optString("spotifyTrackId").takeIf { it.isNotBlank() },
+                        downloadedUri = o.optString("downloadedUri").takeIf { it.isNotBlank() }
+                    )
+                } catch (_: Throwable) {
+                    null
+                }
             }
         } catch (_: Throwable) {
             emptyList()

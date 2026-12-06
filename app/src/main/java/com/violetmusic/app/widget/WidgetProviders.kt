@@ -53,6 +53,20 @@ object WidgetActions {
     const val ACTION_WIDGET_PINNED = "com.violetmusic.app.widget.PINNED"
 
     val commandFlow = MutableSharedFlow<String>(extraBufferCapacity = 16)
+
+    /**
+     * Обработчик от живого PlayerViewModel (полная логика очереди/офлайна).
+     * Если UI мёртв — null, и команды исполняет headless-fallback MusicService.
+     */
+    @Volatile
+    var uiHandler: ((String) -> Unit)? = null
+
+    /**
+     * Снимок очереди с резолвнутыми streamUrl для headless next/prev,
+     * когда ViewModel мертва (кнопки уведомления без открытого приложения).
+     */
+    @Volatile
+    var queueSnapshot: List<androidx.media3.common.MediaItem> = emptyList()
 }
 
 class WidgetActionReceiver : BroadcastReceiver() {
@@ -76,7 +90,10 @@ class WidgetActionReceiver : BroadcastReceiver() {
                 putExtra("widget_cmd", WidgetActions.ACTION_PLAY_WAVE)
             }
             context.startActivity(launch)
+            return
         }
+        // PLAY_WAVE не эмитим: запуск Activity обрабатывает команду в обоих случаях
+        // (живой VM и убитый процесс) — раньше команда исполнялась ДВАЖДЫ
         WidgetActions.commandFlow.tryEmit(action)
     }
 }
@@ -106,6 +123,12 @@ object WidgetUpdater {
     private var loadedArtUrl: String? = null
     @Volatile
     private var loadingArtUrl: String? = null
+    // Метка «обложка по этому URL не загрузилась»: без неё каждый пуш виджета
+    // заново качал тот же битый URL (шторм повторных запросов)
+    @Volatile
+    private var failedArtKey: String? = null
+    @Volatile
+    private var failedArtAtMs: Long = 0L
     private var artFetchJob: Job? = null
 
     @Volatile
@@ -117,6 +140,8 @@ object WidgetUpdater {
 
     @Volatile
     private var liveStage = WidgetLyricStage()
+    @Volatile
+    private var stageVersion: Long = 0L
 
     fun updatePlaybackState(
         context: Context,
@@ -173,13 +198,16 @@ object WidgetUpdater {
             .apply()
 
         val cleanArt = artworkUrl?.takeIf { it.isNotBlank() }
+        val artRetryAllowed = { key: String ->
+            !(key == failedArtKey && System.currentTimeMillis() - failedArtAtMs < 5 * 60_000L)
+        }
         if (cleanArt != null) {
-            if (cleanArt != loadedArtUrl && cleanArt != loadingArtUrl) {
+            if (cleanArt != loadedArtUrl && cleanArt != loadingArtUrl && artRetryAllowed(cleanArt)) {
                 startArtworkFetch(context, cleanArt, localAudioUri, resetOldArt = true)
             }
         } else if (!localAudioUri.isNullOrBlank()) {
             val localKey = "local_embed:$localAudioUri"
-            if (localKey != loadedArtUrl && localKey != loadingArtUrl) {
+            if (localKey != loadedArtUrl && localKey != loadingArtUrl && artRetryAllowed(localKey)) {
                 startArtworkFetch(context, localKey, localAudioUri, resetOldArt = true)
             }
         } else {
@@ -230,49 +258,60 @@ object WidgetUpdater {
         )
         liveStage = stage
         latestPendingStage = stage
+        stageVersion++
 
         // Coalesce rapid ticks onto a dedicated single background worker so Launcher Binder never clogs or freezes
         if (renderPending.compareAndSet(false, true)) {
             renderExecutor.execute {
-                try {
+                // Кадр мог прийти, пока предыдущий ещё рисовался: раньше такой
+                // кадр терялся до следующего тика (а на паузе — навсегда).
+                // Дорисовываем, пока версия сцены меняется.
+                while (true) {
                     val toDraw = latestPendingStage ?: stage
-                    val mgr = AppWidgetManager.getInstance(appCtx)
-                    val glassIds = mgr.getAppWidgetIds(ComponentName(appCtx, VioletLyricsGlassWidgetProvider::class.java))
-                    val largeIds = mgr.getAppWidgetIds(ComponentName(appCtx, VioletLyricsLargeWidgetProvider::class.java))
-                    val cardIds = mgr.getAppWidgetIds(ComponentName(appCtx, VioletCardWidgetProvider::class.java))
+                    val version = stageVersion
+                    try {
+                        val mgr = AppWidgetManager.getInstance(appCtx)
+                        val glassIds = mgr.getAppWidgetIds(ComponentName(appCtx, VioletLyricsGlassWidgetProvider::class.java))
+                        val largeIds = mgr.getAppWidgetIds(ComponentName(appCtx, VioletLyricsLargeWidgetProvider::class.java))
+                        val cardIds = mgr.getAppWidgetIds(ComponentName(appCtx, VioletCardWidgetProvider::class.java))
 
-                    if (cardIds.isNotEmpty()) {
-                        val txt = toDraw.activeLine?.text?.takeIf { it.isNotBlank() } ?: "♪"
-                        val sc = sungCharCount
-                        val styled: CharSequence = if (sc in 0 until txt.length) {
-                            SpannableString(txt).apply {
-                                if (sc > 0) setSpan(ForegroundColorSpan(0xFFFFFFFF.toInt()), 0, sc, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                                setSpan(ForegroundColorSpan(0x68FFFFFF), sc, txt.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        if (cardIds.isNotEmpty()) {
+                            val txt = toDraw.activeLine?.text?.takeIf { it.isNotBlank() } ?: "♪"
+                            val sc = sungCharCount
+                            val styled: CharSequence = if (sc in 0 until txt.length) {
+                                SpannableString(txt).apply {
+                                    if (sc > 0) setSpan(ForegroundColorSpan(0xFFFFFFFF.toInt()), 0, sc, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                                    setSpan(ForegroundColorSpan(0x68FFFFFF), sc, txt.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                                }
+                            } else txt
+                            val partialCard = RemoteViews(appCtx.packageName, R.layout.widget_card).apply {
+                                setTextViewText(R.id.widget_card_lyric, styled)
                             }
-                        } else txt
-                        val partialCard = RemoteViews(appCtx.packageName, R.layout.widget_card).apply {
-                            setTextViewText(R.id.widget_card_lyric, styled)
+                            mgr.partiallyUpdateAppWidget(cardIds, partialCard)
                         }
-                        mgr.partiallyUpdateAppWidget(cardIds, partialCard)
-                    }
 
-                    if (glassIds.isNotEmpty()) {
-                        val bmp = renderLyricsStageBitmap(toDraw, isLarge = false)
-                        val partial = RemoteViews(appCtx.packageName, R.layout.widget_lyrics_glass).apply {
-                            setImageViewBitmap(R.id.widget_lyrics_stage_iv, bmp)
+                        if (glassIds.isNotEmpty()) {
+                            val bmp = renderLyricsStageBitmap(toDraw, isLarge = false)
+                            val partial = RemoteViews(appCtx.packageName, R.layout.widget_lyrics_glass).apply {
+                                setImageViewBitmap(R.id.widget_lyrics_stage_iv, bmp)
+                            }
+                            mgr.partiallyUpdateAppWidget(glassIds, partial)
                         }
-                        mgr.partiallyUpdateAppWidget(glassIds, partial)
-                    }
-                    if (largeIds.isNotEmpty()) {
-                        val bmp = renderLyricsStageBitmap(toDraw, isLarge = true)
-                        val partial = RemoteViews(appCtx.packageName, R.layout.widget_lyrics_large).apply {
-                            setImageViewBitmap(R.id.widget_lyrics_large_stage_iv, bmp)
+                        if (largeIds.isNotEmpty()) {
+                            val bmp = renderLyricsStageBitmap(toDraw, isLarge = true)
+                            val partial = RemoteViews(appCtx.packageName, R.layout.widget_lyrics_large).apply {
+                                setImageViewBitmap(R.id.widget_lyrics_large_stage_iv, bmp)
+                            }
+                            mgr.partiallyUpdateAppWidget(largeIds, partial)
                         }
-                        mgr.partiallyUpdateAppWidget(largeIds, partial)
+                    } catch (_: Throwable) {
+                    } finally {
+                        renderPending.set(false)
                     }
-                } catch (_: Throwable) {
-                } finally {
-                    renderPending.set(false)
+                    if (stageVersion == version) break
+                    // Новый кадр пришёл за время рендера: занимаем слот снова.
+                    // Если слот уже занят — тик сам запланировал следующий проход.
+                    if (!renderPending.compareAndSet(false, true)) break
                 }
             }
         }
@@ -306,6 +345,11 @@ object WidgetUpdater {
                             rebuildGlassBg(appCtx, square)
                             loadedArtUrl = artKey
                             fetchedOk = true
+                            failedArtKey = null
+                        } else {
+                            // Неудача: не ретраим этот ключ минимум 5 минут (анти-шторм)
+                            failedArtKey = artKey
+                            failedArtAtMs = System.currentTimeMillis()
                         }
                         loadingArtUrl = null
                     }
@@ -554,7 +598,8 @@ object WidgetUpdater {
             val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = 0x99FFFFFF.toInt()
                 textSize = if (isLarge) 19f else 17f
-                typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+                // Та же типографика, что в приложении и караоке-лирике (ExtraBold)
+                typeface = Typeface.create("sans-serif-black", Typeface.NORMAL)
                 textAlign = Paint.Align.CENTER
             }
             val msg = "♪ Живой текст появится при воспроизведении"
@@ -582,7 +627,8 @@ object WidgetUpdater {
         var activeTextSize = if (isLarge) 23f else 21f
         val activePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             textSize = activeTextSize
-            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            // ExtraBold, как активная строка караоке в приложении
+            typeface = Typeface.create("sans-serif-black", Typeface.NORMAL)
             color = 0xFFFFFFFF.toInt()
             isSubpixelText = true
         }
@@ -600,7 +646,8 @@ object WidgetUpdater {
 
         val sidePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             textSize = sideTextSize
-            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
+            // В приложении соседние строки лирики тоже ExtraBold (отличаются альфой/блюром)
+            typeface = Typeface.create("sans-serif-black", Typeface.NORMAL)
             textAlign = Paint.Align.CENTER
             isSubpixelText = true
         }
