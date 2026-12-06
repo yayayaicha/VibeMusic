@@ -71,7 +71,12 @@ private class ThemedMediaNotificationProvider(
     private fun styleNotification(notification: Notification) {
         val prefs = context.getSharedPreferences("violet_music_store_v2", Context.MODE_PRIVATE)
         val isBlue = prefs.getString("app_color_theme", "violet") == "blue"
-        val themeColor = if (isBlue) 0xFF1D4ED8.toInt() else 0xFF7C3AED.toInt()
+        val isZulu = prefs.getString("app_color_theme", "violet") == "zulu"
+        val themeColor = when {
+            isZulu -> 0xFF1DB954.toInt()
+            isBlue -> 0xFF1D4ED8.toInt()
+            else -> 0xFF7C3AED.toInt()
+        }
         notification.color = themeColor
         if (notification.extras == null) {
             notification.extras = Bundle()

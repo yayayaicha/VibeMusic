@@ -16,31 +16,18 @@ data class AuthUser(
     val email: String,
     val username: String,
     val phone: String = "",
+    val emailVerified: Boolean = false,
     val createdAt: String = ""
 )
 
 /**
- * Клиент реальной аутентификации (сервер — каталог server/ в репозитории:
- * Node/Express + JWT + SQLite). Токен и профиль аккаунта хранятся локально
- * в SharedPreferences "violet_music_auth" и восстанавливаются при запуске.
+ * Клиент аутентификации v2.
+ * Новый флоу: код на почту → пароль → вход по email/телефону.
  */
 class AuthRepository(context: Context) {
 
     companion object {
-        /**
-         * Адрес сервера аутентификации (каталог server/ в репозитории).
-         * Задеплой: Railway, проект vibemusic-auth, сервис vibemusic-auth.
-         * Домен vibemusic.com не используется — он не наш. При покупке своего
-         * домена: привязать его к сервису (railway domain <домен>), добавить
-         * CNAME в его DNS и поменять BASE_URL на "https://<домен>".
-         */
         const val BASE_URL = "https://vibemusic-auth-production.up.railway.app"
-
-        /**
-         * Резервный адрес. Сейчас совпадает с основным: если когда-нибудь
-         * появится второй инстанс или кастомный домен — укажите его здесь,
-         * и при недоступности основного приложение переключится автоматически.
-         */
         const val FALLBACK_URL = "https://vibemusic-auth-production.up.railway.app"
     }
 
@@ -57,31 +44,22 @@ class AuthRepository(context: Context) {
 
     fun getToken(): String? = prefs.getString("auth_token", null)
 
-    /**
-     * Определяет рабочий адрес auth-сервера. Основной — BASE_URL (vibemusic.com).
-     * Если на нём отвечает не наш сервис (например, домен ещё смотрит на старый
-     * хостинг), автоматически используется FALLBACK_URL (Railway) — и результат
-     * запоминается, чтобы не проверять при каждом запросе. Кэш сбрасывается,
-     * если основной/резервный адрес вдруг станет недоступен.
-     */
+    private var cachedBaseUrl: String? = null
+
     private fun resolveBaseUrl(): String {
+        cachedBaseUrl?.let { return it }
         val cached = prefs.getString("auth_base_url", null)
-        if (!cached.isNullOrBlank()) return cached
+        if (!cached.isNullOrBlank()) { cachedBaseUrl = cached; return cached }
         val resolved = runCatching {
             val req = Request.Builder().url("$BASE_URL/api/health").get().build()
             http.newCall(req).execute().use { resp ->
                 val body = resp.body?.string() ?: ""
                 val obj = runCatching { JSONObject(body) }.getOrNull()
-                if (resp.isSuccessful && obj?.optString("service", "") == "vibemusic-auth") {
-                    BASE_URL
-                } else {
-                    FALLBACK_URL
-                }
+                if (resp.isSuccessful && obj?.optString("service", "")?.contains("vibemusic-auth") == true) BASE_URL
+                else FALLBACK_URL
             }
         }.getOrElse { FALLBACK_URL }
-        // Кэшируем только подтверждённый основной адрес. Fallback не кэшируем,
-        // чтобы после появления DNS приложение само вернулось на BASE_URL.
-        if (resolved == BASE_URL) prefs.edit().putString("auth_base_url", BASE_URL).apply()
+        if (resolved == BASE_URL) { prefs.edit().putString("auth_base_url", BASE_URL).apply(); cachedBaseUrl = BASE_URL }
         return resolved
     }
 
@@ -91,29 +69,61 @@ class AuthRepository(context: Context) {
             return prefs.getString("auth_user_json", null)?.let { parseUserJson(it) }
         }
 
-    suspend fun register(email: String, password: String, username: String, phone: String = ""): Result<AuthUser> =
-        authPost("register", JSONObject()
+    // ─── Регистрация (3 шага) ───
+
+    /** Шаг 1: отправить код на почту */
+    suspend fun sendVerificationCode(email: String): Result<String> =
+        authPost("send-code", JSONObject().put("email", email.trim()).toString())
+
+    /** Шаг 2: подтвердить код */
+    suspend fun verifyCode(email: String, code: String): Result<String> =
+        authPost("verify-code", JSONObject()
             .put("email", email.trim())
-            .put("password", password)
-            .put("username", username.trim())
-            .put("phone", phone.trim())
+            .put("code", code.trim())
             .toString())
 
-    suspend fun login(email: String, password: String): Result<AuthUser> =
-        authPost("login", JSONObject()
+    /** Шаг 3: завершить регистрацию (пароль) */
+    suspend fun completeRegistration(email: String, password: String): Result<AuthUser> =
+        authPostAndParse("complete-registration", JSONObject()
             .put("email", email.trim())
             .put("password", password)
             .toString())
 
-    /**
-     * Восстановление сессии при запуске: проверяет сохранённый токен на сервере.
-     * При 401 очищает данные; при сетевой ошибке возвращает сохранённый
-     * пользователя (мягкий офлайн-режим), чтобы не выбрасывать из аккаунта.
-     */
+    // ─── Вход ───
+
+    /** Вход по паролю (email или телефон) */
+    suspend fun login(login: String, password: String): Result<AuthUser> =
+        authPostAndParse("login", JSONObject()
+            .put("login", login.trim())
+            .put("password", password)
+            .toString())
+
+    /** Отправить код для входа (по email или телефону) */
+    suspend fun sendLoginCode(login: String): Result<String> =
+        authPost("send-code-login", JSONObject().put("login", login.trim()).toString())
+
+    /** Вход по коду */
+    suspend fun loginWithCode(login: String, code: String): Result<AuthUser> =
+        authPostAndParse("login-with-code", JSONObject()
+            .put("login", login.trim())
+            .put("code", code.trim())
+            .toString())
+
+    // ─── Профиль ───
+
+    /** Добавить/обновить телефон */
+    suspend fun updatePhone(phone: String): Result<AuthUser> =
+        authPut("profile/phone", JSONObject().put("phone", phone).toString())
+
+    /** Обновить имя */
+    suspend fun updateUsername(username: String): Result<AuthUser> =
+        authPut("profile/username", JSONObject().put("username", username.trim()).toString())
+
+    // ─── Сессия ───
+
     suspend fun restoreSession(): AuthUser? = withContext(Dispatchers.IO) {
         val token = prefs.getString("auth_token", null)
         if (token.isNullOrBlank()) return@withContext null
-        if (BASE_URL.isBlank()) return@withContext currentUser
         try {
             val req = Request.Builder()
                 .url("${resolveBaseUrl()}/api/auth/me")
@@ -128,55 +138,86 @@ class AuthRepository(context: Context) {
                         persistSession(token, parsed)
                         parsed
                     }
-                    resp.code == 401 -> {
-                        // Токен отозван/истёк (с пустым или не-JSON телом) —
-                        // чистим локальную сессию в любом случае
-                        logout()
-                        null
-                    }
-                    // Сетевая ошибка, чужой ответ или 5xx — мягкий офлайн-режим
+                    resp.code == 401 -> { logout(); null }
                     else -> currentUser
                 }
             }
-        } catch (_: Throwable) {
-            currentUser
-        }
+        } catch (_: Throwable) { currentUser }
     }
 
     fun logout() {
+        cachedBaseUrl = null
         prefs.edit().remove("auth_token").remove("auth_user_json").apply()
     }
 
-    private suspend fun authPost(path: String, bodyJson: String): Result<AuthUser> =
+    // ─── Приватные методы ───
+
+    private suspend fun authPost(path: String, bodyJson: String): Result<String> =
         withContext(Dispatchers.IO) {
-            if (BASE_URL.isBlank()) {
-                return@withContext Result.failure(
-                    IllegalStateException(
-                        "Сервер авторизации не настроен. Задеплойте каталог server/ " +
-                            "(Railway/Render) и укажите его адрес в AuthRepository.BASE_URL."
-                    )
-                )
-            }
             try {
-                val primary = postAuth(path, bodyJson, resolveBaseUrl())
-                val err = primary.exceptionOrNull()
-                // Если основной адрес отвечает «чужим» сайтом — пробуем резервный
-                // адрес Railway (без кэширования: DNS может появиться позже).
-                if (err is WrongServerException && BASE_URL != FALLBACK_URL) {
-                    return@withContext postAuth(path, bodyJson, FALLBACK_URL)
-                }
-                return@withContext primary
+                val result = postInternal(path, bodyJson, resolveBaseUrl())
+                result.map { json -> json.optString("message", "OK") }
             } catch (_: IOException) {
-                Result.failure(IllegalStateException("Нет связи с сервером авторизации. Проверьте интернет."))
+                Result.failure(IllegalStateException("Нет связи с сервером. Проверьте интернет."))
             } catch (_: Throwable) {
-                Result.failure(IllegalStateException("Ошибка авторизации. Попробуйте ещё раз."))
+                Result.failure(IllegalStateException("Ошибка. Попробуйте ещё раз."))
             }
         }
 
-    /** Исключение: адрес ответил, но это не наш auth-сервер (нет JSON / другой сервис). */
-    private class WrongServerException : Exception()
+    private suspend fun authPostAndParse(path: String, bodyJson: String): Result<AuthUser> =
+        withContext(Dispatchers.IO) {
+            try {
+                val result = postInternal(path, bodyJson, resolveBaseUrl())
+                result.fold(
+                    onSuccess = { json ->
+                        try {
+                            val token = json.optString("token", "")
+                            val userObj = json.optJSONObject("user") ?: return@fold Result.failure(IllegalStateException("Ошибка сервера"))
+                            val user = parseUserFromJson(userObj) ?: return@fold Result.failure(IllegalStateException("Ошибка сервера"))
+                            if (token.isBlank()) return@fold Result.failure(IllegalStateException("Ошибка сервера"))
+                            persistSession(token, user)
+                            Result.success(user)
+                        } catch (e: Exception) {
+                            Result.failure(e)
+                        }
+                    },
+                    onFailure = { Result.failure(it) }
+                )
+            } catch (e: IOException) {
+                Result.failure(IllegalStateException("Нет связи с сервером. Проверьте интернет."))
+            } catch (e: Throwable) {
+                Result.failure(IllegalStateException("Ошибка. Попробуйте ещё раз."))
+            }
+        }
 
-    private fun postAuth(path: String, bodyJson: String, baseUrl: String): Result<AuthUser> {
+    private suspend fun authPut(path: String, bodyJson: String): Result<AuthUser> =
+        withContext(Dispatchers.IO) {
+            try {
+                val token = getToken() ?: return@withContext Result.failure(IllegalStateException("Не авторизован."))
+                val url = "${resolveBaseUrl()}/api/auth/$path"
+                val req = Request.Builder()
+                    .url(url)
+                    .put(bodyJson.toRequestBody("application/json".toMediaType()))
+                    .header("Authorization", "Bearer $token")
+                    .build()
+                http.newCall(req).execute().use { resp ->
+                    val body = resp.body?.string() ?: ""
+                    if (resp.isSuccessful) {
+                        val obj = JSONObject(body)
+                        val user = parseUserFromJson(obj.optJSONObject("user") ?: return@use Result.failure(IllegalStateException("Ошибка сервера")))
+                        updateSessionUser(user)
+                        Result.success(user)
+                    } else {
+                        val err = runCatching { JSONObject(body).optString("error", "") }.getOrNull() ?: "Ошибка (${resp.code})"
+                        Result.failure(IllegalStateException(err))
+                    }
+                }
+            } catch (_: IOException) {
+                Result.failure(IllegalStateException("Нет связи с сервером."))
+            }
+        }
+
+    private fun postInternal(path: String, bodyJson: String, baseUrl: String): Result<JSONObject> {
         val req = Request.Builder()
             .url("$baseUrl/api/auth/$path")
             .post(bodyJson.toRequestBody("application/json".toMediaType()))
@@ -184,46 +225,43 @@ class AuthRepository(context: Context) {
         http.newCall(req).execute().use { resp ->
             val body = resp.body?.string() ?: ""
             if (resp.isSuccessful) {
-                val obj = runCatching { JSONObject(body) }.getOrElse { throw WrongServerException() }
-                val token = obj.optString("token", "")
-                val userObj = obj.optJSONObject("user")
-                if (token.isBlank() || userObj == null) {
-                    return Result.failure(
-                        IllegalStateException("Некорректный ответ сервера авторизации")
-                    )
-                }
-                val user = parseUserFromJson(userObj)
-                persistSession(token, user)
-                return Result.success(user)
+                val obj = runCatching { JSONObject(body) }.getOrNull()
+                if (obj == null) return Result.failure(IllegalStateException("Ошибка сервера"))
+                return Result.success(obj)
             }
-            // Ошибочный код: 4xx/5xx с валидным JSON {"error":...} — ответ самого сервера.
-            // Любой другой ответ (HTML старой страницы и т.п.) — чужой сервер.
             val serverError = runCatching { JSONObject(body).optString("error", "") }.getOrNull()
-            if (serverError == null) throw WrongServerException()
-            return Result.failure(IllegalStateException(httpErrorToMessage(resp.code, serverError)))
+            return Result.failure(IllegalStateException(serverError ?: httpErrorToMessage(resp.code, "")))
         }
     }
 
     private fun httpErrorToMessage(code: Int, serverError: String): String = when (code) {
-        400 -> serverError.ifBlank { "Проверьте данные: email и пароль (минимум 8 символов)." }
-        401 -> "Неверный email или пароль."
-        409 -> serverError.ifBlank { "Пользователь с таким email уже зарегистрирован." }
-        429 -> "Слишком много попыток. Подождите минуту и повторите."
-        else -> serverError.ifBlank { "Сервер авторизации вернул ошибку ($code)." }
+        400 -> serverError.ifBlank { "Проверьте введённые данные." }
+        401 -> "Неверный email/телефон или пароль."
+        404 -> "Аккаунт не найден."
+        409 -> "Пользователь с таким email уже зарегистрирован."
+        429 -> "Слишком много попыток. Подождите минуту."
+        else -> serverError.ifBlank { "Ошибка сервера ($code)." }
     }
 
     private fun persistSession(token: String, user: AuthUser) {
         prefs.edit()
             .putString("auth_token", token)
-            .putString("auth_user_json", JSONObject()
-                .put("id", user.id)
-                .put("email", user.email)
-                .put("username", user.username)
-                .put("phone", user.phone)
-                .put("createdAt", user.createdAt)
-                .toString())
+            .putString("auth_user_json", userToJson(user).toString())
             .apply()
     }
+
+    private fun updateSessionUser(user: AuthUser) {
+        val token = prefs.getString("auth_token", null) ?: return
+        persistSession(token, user)
+    }
+
+    private fun userToJson(user: AuthUser): JSONObject = JSONObject()
+        .put("id", user.id)
+        .put("email", user.email)
+        .put("username", user.username)
+        .put("phone", user.phone)
+        .put("emailVerified", user.emailVerified)
+        .put("createdAt", user.createdAt)
 
     private fun parseUserJson(raw: String): AuthUser? =
         runCatching { parseUserFromJson(JSONObject(raw)) }.getOrNull()
@@ -233,6 +271,7 @@ class AuthRepository(context: Context) {
         email = obj.optString("email", ""),
         username = obj.optString("username", ""),
         phone = obj.optString("phone", ""),
+        emailVerified = obj.optBoolean("emailVerified", false),
         createdAt = obj.optString("createdAt", "")
     )
 }

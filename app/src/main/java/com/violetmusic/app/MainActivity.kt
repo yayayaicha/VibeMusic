@@ -77,6 +77,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.ui.res.painterResource
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
@@ -654,9 +655,10 @@ private fun AnimatedFavoriteButton(
 private fun WelcomeAuthScreen(vm: PlayerViewModel, isAuthBusy: Boolean) {
     var emailInput by remember { mutableStateOf("") }
     var passwordInput by remember { mutableStateOf("") }
-    var phoneInput by remember { mutableStateOf("") }
+    var codeInput by remember { mutableStateOf("") }
     var isRegisterMode by remember { mutableStateOf(true) }
-    var showPhoneField by remember { mutableStateOf(false) }
+    var regStep by remember { mutableIntStateOf(0) } // 0=email, 1=code, 2=password
+    var loginWithCode by remember { mutableStateOf(false) }
     val errorMsg by vm.errorMsg.collectAsState()
     val authUser by vm.authUser.collectAsState()
 
@@ -669,7 +671,7 @@ private fun WelcomeAuthScreen(vm: PlayerViewModel, isAuthBusy: Boolean) {
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
-                onClick = { if (showPhoneField) showPhoneField = false }
+                onClick = { }
             )
     ) {
         Column(
@@ -681,34 +683,18 @@ private fun WelcomeAuthScreen(vm: PlayerViewModel, isAuthBusy: Boolean) {
         ) {
             Spacer(Modifier.height(72.dp))
 
-            // Branding: VioletMusic логотип
-            Box(
-                modifier = Modifier
-                    .size(80.dp)
-                    .shadow(24.dp, RoundedCornerShape(24.dp))
-                    .clip(RoundedCornerShape(24.dp))
-                    .background(
-                        Brush.linearGradient(
-                            colors = listOf(
-                                VioletBlackPalette.AccentPurple,
-                                VioletBlackPalette.AccentPurple.copy(alpha = 0.6f)
-                            )
-                        )
-                    ),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.MusicNote,
-                    contentDescription = null,
-                    tint = Color.White,
-                    modifier = Modifier.size(40.dp)
-                )
-            }
+            // Branding: иконка VibeMusic
+            Icon(
+                painter = painterResource(R.drawable.ic_launcher_violet),
+                contentDescription = "VibeMusic",
+                tint = Color.Unspecified,
+                modifier = Modifier.size(80.dp)
+            )
 
             Spacer(Modifier.height(20.dp))
 
             Text(
-                text = "VioletMusic",
+                text = "VibeMusic",
                 color = VioletBlackPalette.TextPrimary,
                 fontSize = 28.sp,
                 fontWeight = FontWeight.Bold,
@@ -722,113 +708,237 @@ private fun WelcomeAuthScreen(vm: PlayerViewModel, isAuthBusy: Boolean) {
 
             Spacer(Modifier.height(36.dp))
 
-            // Поля ввода
-            OutlinedTextField(
-                value = emailInput,
-                onValueChange = { emailInput = it },
-                label = { Text("Email") },
-                placeholder = { Text("example@mail.com") },
-                singleLine = true,
-                enabled = !isAuthBusy,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = if (isRegisterMode) ImeAction.Next else ImeAction.Done),
-                colors = violetFieldColors(),
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier.fillMaxWidth()
-            )
-
-            Spacer(Modifier.height(12.dp))
-
-            OutlinedTextField(
-                value = passwordInput,
-                onValueChange = { passwordInput = it },
-                label = { Text("Пароль") },
-                placeholder = { Text("Минимум 8 символов") },
-                singleLine = true,
-                enabled = !isAuthBusy,
-                visualTransformation = PasswordVisualTransformation(),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
-                colors = violetFieldColors(),
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier.fillMaxWidth()
-            )
-
-            // Номер телефона — опционально, показывается по кнопке "Добавить номер"
             if (isRegisterMode) {
-                Spacer(Modifier.height(8.dp))
-                if (showPhoneField) {
+                // ─── РЕГИСТРАЦИЯ: 3 шага ───
+                when (regStep) {
+                    0 -> {
+                        // Шаг 1: ввод почты → отправить код
+                        OutlinedTextField(
+                            value = emailInput,
+                            onValueChange = { emailInput = it },
+                            label = { Text("Email") },
+                            placeholder = { Text("example@mail.com") },
+                            singleLine = true,
+                            enabled = !isAuthBusy,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Done),
+                            colors = violetFieldColors(),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            "Мы отправим код подтверждения на этот email",
+                            color = VioletBlackPalette.TextSubdued,
+                            fontSize = 11.sp
+                        )
+                        Spacer(Modifier.height(20.dp))
+                        Button(
+                            onClick = { vm.sendRegistrationCode(emailInput) { ok -> if (ok) regStep = 1 } },
+                            enabled = !isAuthBusy && emailInput.isNotBlank(),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = VioletBlackPalette.AccentPurple,
+                                disabledContainerColor = VioletBlackPalette.BgCard
+                            ),
+                            shape = RoundedCornerShape(50),
+                            modifier = Modifier.fillMaxWidth().height(52.dp)
+                        ) {
+                            if (isAuthBusy) {
+                                CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                            }
+                            Text("Отправить код", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                    1 -> {
+                        // Шаг 2: ввод кода → подтвердить
+                        Text(
+                            "Код отправлен на $emailInput",
+                            color = VioletBlackPalette.TextSubdued,
+                            fontSize = 12.sp
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        TextButton(onClick = { vm.sendRegistrationCode(emailInput) { ok -> if (!ok) regStep = 0 } }) {
+                            Text("Отправить ещё раз", color = VioletBlackPalette.AccentSoft, fontSize = 12.sp)
+                        }
+                        Spacer(Modifier.height(12.dp))
+                        OutlinedTextField(
+                            value = codeInput,
+                            onValueChange = { if (it.length <= 6) codeInput = it },
+                            label = { Text("Код из письма") },
+                            placeholder = { Text("000000") },
+                            singleLine = true,
+                            enabled = !isAuthBusy,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword, imeAction = ImeAction.Done),
+                            colors = violetFieldColors(),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Spacer(Modifier.height(20.dp))
+                        Button(
+                            onClick = { vm.verifyRegistrationCode(emailInput, codeInput) { ok -> if (ok) regStep = 2 } },
+                            enabled = !isAuthBusy && codeInput.length == 6,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = VioletBlackPalette.AccentPurple,
+                                disabledContainerColor = VioletBlackPalette.BgCard
+                            ),
+                            shape = RoundedCornerShape(50),
+                            modifier = Modifier.fillMaxWidth().height(52.dp)
+                        ) {
+                            if (isAuthBusy) {
+                                CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                            }
+                            Text("Подтвердить", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                    2 -> {
+                        // Шаг 3: придумать пароль
+                        Text(
+                            "Email подтверждён ✓",
+                            color = Color(0xFF4ADE80),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Spacer(Modifier.height(12.dp))
+                        OutlinedTextField(
+                            value = passwordInput,
+                            onValueChange = { passwordInput = it },
+                            label = { Text("Пароль") },
+                            placeholder = { Text("Минимум 8 символов") },
+                            singleLine = true,
+                            enabled = !isAuthBusy,
+                            visualTransformation = PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+                            colors = violetFieldColors(),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            if (passwordInput.length < 8) "Минимум 8 символов" else "Надёжный пароль ✓",
+                            color = if (passwordInput.length < 8) VioletBlackPalette.TextSubdued else Color(0xFF4ADE80),
+                            fontSize = 11.sp
+                        )
+                        Spacer(Modifier.height(20.dp))
+                        Button(
+                            onClick = { vm.completeRegistration(emailInput, passwordInput) { /* authUser изменится */ } },
+                            enabled = !isAuthBusy && passwordInput.length >= 8,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = VioletBlackPalette.AccentPurple,
+                                disabledContainerColor = VioletBlackPalette.BgCard
+                            ),
+                            shape = RoundedCornerShape(50),
+                            modifier = Modifier.fillMaxWidth().height(52.dp)
+                        ) {
+                            if (isAuthBusy) {
+                                CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                            }
+                            Text("Создать аккаунт", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        TextButton(
+                            onClick = { regStep = 0; codeInput = ""; passwordInput = "" },
+                            enabled = !isAuthBusy
+                        ) {
+                            Text("Начать заново", color = VioletBlackPalette.TextSubdued, fontSize = 12.sp)
+                        }
+                    }
+                }
+            } else {
+                // ─── ВХОД: email/телефон + пароль ИЛИ код ───
+                OutlinedTextField(
+                    value = emailInput,
+                    onValueChange = { emailInput = it },
+                    label = { Text("Email или номер телефона") },
+                    placeholder = { Text("example@mail.com или +79991234567") },
+                    singleLine = true,
+                    enabled = !isAuthBusy,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = if (loginWithCode) ImeAction.Done else ImeAction.Next),
+                    colors = violetFieldColors(),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(12.dp))
+
+                if (loginWithCode) {
+                    // Вход по коду
                     OutlinedTextField(
-                        value = phoneInput,
-                        onValueChange = { phoneInput = it },
-                        label = { Text("Номер телефона (необязательно)") },
-                        placeholder = { Text("+7 (999) 123-45-67") },
+                        value = codeInput,
+                        onValueChange = { if (it.length <= 6) codeInput = it },
+                        label = { Text("Код из письма") },
+                        placeholder = { Text("000000") },
                         singleLine = true,
                         enabled = !isAuthBusy,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone, imeAction = ImeAction.Done),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword, imeAction = ImeAction.Done),
                         colors = violetFieldColors(),
-                        supportingText = { Text("Для восстановления доступа к аккаунту", color = VioletBlackPalette.TextSubdued, fontSize = 10.sp) },
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier.fillMaxWidth()
                     )
-                } else {
+                    Spacer(Modifier.height(8.dp))
                     TextButton(
-                        onClick = { showPhoneField = true }
+                        onClick = { vm.sendLoginCode(emailInput) { ok -> if (!ok) codeInput = "" } },
+                        enabled = !isAuthBusy && emailInput.isNotBlank()
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Add,
-                            contentDescription = null,
-                            tint = VioletBlackPalette.AccentSoft,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(Modifier.width(4.dp))
-                        Text(
-                            "Добавить номер телефона (необязательно)",
-                            color = VioletBlackPalette.AccentSoft,
-                            fontSize = 12.sp
-                        )
+                        Text("Отправить код", color = VioletBlackPalette.AccentSoft, fontSize = 12.sp)
                     }
-                }
-            }
-
-            Spacer(Modifier.height(20.dp))
-
-            // Кнопка действия
-            Button(
-                onClick = {
-                    if (isRegisterMode) {
-                        vm.registerAccount(
-                            emailInput,
-                            passwordInput,
-                            emailInput.substringBefore("@").ifBlank { "Слушатель" },
-                            phoneInput
-                        ) { /* authUser обновится автоматически — вернётся к music UI */ }
-                    } else {
-                        vm.loginAccount(emailInput, passwordInput) {
-                            /* authUser обновится автоматически */ }
+                    Spacer(Modifier.height(12.dp))
+                    Button(
+                        onClick = { vm.loginWithCode(emailInput, codeInput) { /* authUser изменится */ } },
+                        enabled = !isAuthBusy && emailInput.isNotBlank() && codeInput.length == 6,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = VioletBlackPalette.AccentPurple,
+                            disabledContainerColor = VioletBlackPalette.BgCard
+                        ),
+                        shape = RoundedCornerShape(50),
+                        modifier = Modifier.fillMaxWidth().height(52.dp)
+                    ) {
+                        if (isAuthBusy) {
+                            CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                        }
+                        Text("Войти по коду", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
                     }
-                },
-                enabled = !isAuthBusy && emailInput.isNotBlank() && passwordInput.length >= 8,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = VioletBlackPalette.AccentPurple,
-                    disabledContainerColor = VioletBlackPalette.BgCard
-                ),
-                shape = RoundedCornerShape(50),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(52.dp)
-            ) {
-                if (isAuthBusy) {
-                    CircularProgressIndicator(
-                        color = Color.White,
-                        strokeWidth = 2.dp,
-                        modifier = Modifier.size(18.dp)
+                    Spacer(Modifier.height(8.dp))
+                    TextButton(onClick = { loginWithCode = false; codeInput = "" }) {
+                        Text("Войти с паролем", color = VioletBlackPalette.AccentSoft, fontSize = 12.sp)
+                    }
+                } else {
+                    // Вход по паролю
+                    OutlinedTextField(
+                        value = passwordInput,
+                        onValueChange = { passwordInput = it },
+                        label = { Text("Пароль") },
+                        singleLine = true,
+                        enabled = !isAuthBusy,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+                        colors = violetFieldColors(),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
                     )
-                    Spacer(Modifier.width(8.dp))
+                    Spacer(Modifier.height(20.dp))
+                    Button(
+                        onClick = { vm.loginAccount(emailInput, passwordInput) { /* authUser изменится */ } },
+                        enabled = !isAuthBusy && emailInput.isNotBlank() && passwordInput.length >= 8,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = VioletBlackPalette.AccentPurple,
+                            disabledContainerColor = VioletBlackPalette.BgCard
+                        ),
+                        shape = RoundedCornerShape(50),
+                        modifier = Modifier.fillMaxWidth().height(52.dp)
+                    ) {
+                        if (isAuthBusy) {
+                            CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                        }
+                        Text("Войти", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    TextButton(onClick = { loginWithCode = true; passwordInput = "" }) {
+                        Text("Войти по коду", color = VioletBlackPalette.AccentSoft, fontSize = 12.sp)
+                    }
                 }
-                Text(
-                    if (isRegisterMode) "Зарегистрироваться" else "Войти",
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
             }
 
             // Ошибка
@@ -844,43 +954,35 @@ private fun WelcomeAuthScreen(vm: PlayerViewModel, isAuthBusy: Boolean) {
 
             Spacer(Modifier.height(24.dp))
 
-            // Переключение режима
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.Center
-            ) {
-                Text(
-                    if (isRegisterMode) "Уже есть аккаунт?" else "Нет аккаунта?",
-                    color = VioletBlackPalette.TextSubdued,
-                    fontSize = 13.sp
-                )
-                Spacer(Modifier.width(4.dp))
-                TextButton(
-                    onClick = {
-                        isRegisterMode = !isRegisterMode
-                        showPhoneField = false
-                    },
-                    enabled = !isAuthBusy
-                ) {
+            // Переключение между регистрацией и входом
+            if (regStep == 0) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
                     Text(
-                        if (isRegisterMode) "Войти" else "Создать аккаунт",
-                        color = VioletBlackPalette.AccentSoft,
-                        fontWeight = FontWeight.SemiBold,
+                        if (isRegisterMode) "Уже есть аккаунт?" else "Нет аккаунта?",
+                        color = VioletBlackPalette.TextSubdued,
                         fontSize = 13.sp
                     )
+                    Spacer(Modifier.width(4.dp))
+                    TextButton(
+                        onClick = {
+                            isRegisterMode = !isRegisterMode
+                            regStep = 0; codeInput = ""; passwordInput = ""; loginWithCode = false
+                        },
+                        enabled = !isAuthBusy
+                    ) {
+                        Text(
+                            if (isRegisterMode) "Войти" else "Зарегистрироваться",
+                            color = VioletBlackPalette.AccentSoft,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 13.sp
+                        )
+                    }
                 }
+            } else {
+                Spacer(Modifier.height(24.dp))
             }
 
-            Spacer(Modifier.height(48.dp))
-
-            // Footer
-            Text(
-                "Регистрируясь, ты принимаешь условия использования",
-                color = VioletBlackPalette.TextSubdued.copy(alpha = 0.5f),
-                fontSize = 10.sp,
-                textAlign = TextAlign.Center
-            )
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(24.dp))
         }
     }
 }
@@ -3380,6 +3482,10 @@ private fun ProfileLoginDialog(
 ) {
     val authUser by vm.authUser.collectAsState()
     val isAuthBusy by vm.isAuthBusy.collectAsState()
+    var showPhoneField by remember { mutableStateOf(false) }
+    var phoneInput by remember { mutableStateOf("") }
+    var showUsernameField by remember { mutableStateOf(false) }
+    var usernameInput by remember { mutableStateOf("") }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -3394,30 +3500,114 @@ private fun ProfileLoginDialog(
                     modifier = Modifier.size(22.dp)
                 )
                 Spacer(Modifier.width(8.dp))
-                Text("Аккаунт", color = VioletBlackPalette.TextPrimary, fontWeight = FontWeight.Bold)
+                Text("Профиль", color = VioletBlackPalette.TextPrimary, fontWeight = FontWeight.Bold)
             }
         },
         text = {
             Column {
                 if (authUser != null) {
-                    // Информация об аккаунте
-                    Text(
-                        authUser?.email ?: "",
-                        color = VioletBlackPalette.AccentSoft,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    val authPhone = authUser?.phone?.takeIf { it.isNotBlank() }
-                    if (authPhone != null) {
-                        Text(
-                            "Телефон: $authPhone",
-                            color = VioletBlackPalette.TextSubdued,
-                            fontSize = 12.sp
-                        )
+                    // Email
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Rounded.Mail, null, tint = VioletBlackPalette.AccentSoft, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(authUser?.email ?: "", color = VioletBlackPalette.TextPrimary, fontSize = 13.sp)
                     }
-                    Spacer(Modifier.height(4.dp))
+                    Spacer(Modifier.height(8.dp))
+
+                    // Username (отображается как "Вас зовут" с возможностью смены)
+                    if (showUsernameField) {
+                        OutlinedTextField(
+                            value = usernameInput,
+                            onValueChange = { usernameInput = it },
+                            label = { Text("Имя пользователя") },
+                            singleLine = true,
+                            enabled = !isAuthBusy,
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                            colors = violetFieldColors(),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = { vm.updateUsername(usernameInput) { ok -> if (ok) showUsernameField = false } },
+                                enabled = !isAuthBusy && usernameInput.isNotBlank(),
+                                colors = ButtonDefaults.buttonColors(containerColor = VioletBlackPalette.AccentPurple),
+                                shape = RoundedCornerShape(50),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("Сохранить", fontSize = 12.sp)
+                            }
+                            TextButton(onClick = { showUsernameField = false }) {
+                                Text("Отмена", color = VioletBlackPalette.TextSubdued, fontSize = 12.sp)
+                            }
+                        }
+                    } else {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Rounded.Person, null, tint = VioletBlackPalette.AccentSoft, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(authUser?.username ?: "", color = VioletBlackPalette.TextSubdued, fontSize = 13.sp)
+                            Spacer(Modifier.width(6.dp))
+                            TextButton(onClick = { usernameInput = authUser?.username ?: ""; showUsernameField = true }, enabled = !isAuthBusy) {
+                                Text("Изменить", color = VioletBlackPalette.AccentSoft, fontSize = 11.sp)
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+
+                    // Phone — управление
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Rounded.Phone, null, tint = VioletBlackPalette.AccentSoft, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        val currentPhone = authUser?.phone?.takeIf { it.isNotBlank() }
+                        if (currentPhone != null) {
+                            Text(currentPhone, color = VioletBlackPalette.TextPrimary, fontSize = 13.sp)
+                        } else {
+                            TextButton(onClick = { showPhoneField = !showPhoneField }, enabled = !isAuthBusy) {
+                                Text("+ Добавить телефон", color = VioletBlackPalette.AccentSoft, fontSize = 12.sp)
+                            }
+                        }
+                        if (currentPhone != null && !showPhoneField) {
+                            Spacer(Modifier.width(8.dp))
+                            TextButton(onClick = { phoneInput = currentPhone; showPhoneField = true }, enabled = !isAuthBusy) {
+                                Text("Изменить", color = VioletBlackPalette.AccentSoft, fontSize = 11.sp)
+                            }
+                        }
+                    }
+                    if (showPhoneField) {
+                        Spacer(Modifier.height(6.dp))
+                        OutlinedTextField(
+                            value = phoneInput,
+                            onValueChange = { phoneInput = it },
+                            label = { Text("Номер телефона") },
+                            placeholder = { Text("+79991234567") },
+                            singleLine = true,
+                            enabled = !isAuthBusy,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+                            colors = violetFieldColors(),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = { vm.updatePhone(phoneInput) { ok -> if (ok) showPhoneField = false } },
+                                enabled = !isAuthBusy && phoneInput.length >= 5,
+                                colors = ButtonDefaults.buttonColors(containerColor = VioletBlackPalette.AccentPurple),
+                                shape = RoundedCornerShape(50),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("Сохранить", fontSize = 12.sp)
+                            }
+                            TextButton(onClick = { showPhoneField = false }) {
+                                Text("Отмена", color = VioletBlackPalette.TextSubdued, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+
                     Text(
-                        "Дата регистрации: ${authUser?.createdAt?.take(10) ?: "—"}",
+                        "Аккаунт создан: ${authUser?.createdAt?.take(10) ?: "—"}",
                         color = VioletBlackPalette.TextSubdued,
                         fontSize = 11.sp
                     )
@@ -3425,7 +3615,7 @@ private fun ProfileLoginDialog(
                     Text(
                         "Сессия восстанавливается автоматически",
                         color = VioletBlackPalette.TextSubdued,
-                        fontSize = 11.sp
+                        fontSize = 10.sp
                     )
                 }
             }

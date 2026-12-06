@@ -176,6 +176,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     val isLoggingIn: StateFlow<Boolean> = _isLoggingIn.asStateFlow()
 
     private val authRepo = app.authRepository
+    private val syncManager = app.syncManager
 
     private val _authUser = MutableStateFlow(authRepo.currentUser)
     val authUser: StateFlow<AuthUser?> = _authUser.asStateFlow()
@@ -279,20 +280,54 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    /** Регистрация нового аккаунта на сервере (email + пароль + опционально телефон). */
-    fun registerAccount(email: String, password: String, username: String, phone: String = "", onDone: () -> Unit) {
+    // ─── Регистрация (3 шага: код на почту → пароль) ───
+
+    /** Шаг 1: отправить код на почту */
+    fun sendRegistrationCode(email: String, onDone: (Boolean) -> Unit) {
         viewModelScope.launch {
             _isAuthBusy.value = true
             _errorMsg.value = null
-            val result = authRepo.register(email, password, username, phone)
+            val result = authRepo.sendVerificationCode(email)
+            result.onSuccess {
+                _isAuthBusy.value = false
+                onDone(true)
+            }.onFailure { e ->
+                _errorMsg.value = e.message ?: "Не удалось отправить код"
+                _isAuthBusy.value = false
+                onDone(false)
+            }
+        }
+    }
+
+    /** Шаг 2: подтвердить код */
+    fun verifyRegistrationCode(email: String, code: String, onDone: (Boolean) -> Unit) {
+        viewModelScope.launch {
+            _isAuthBusy.value = true
+            _errorMsg.value = null
+            val result = authRepo.verifyCode(email, code)
+            result.onSuccess {
+                _isAuthBusy.value = false
+                onDone(true)
+            }.onFailure { e ->
+                _errorMsg.value = e.message ?: "Неверный код"
+                _isAuthBusy.value = false
+                onDone(false)
+            }
+        }
+    }
+
+    /** Шаг 3: завершить регистрацию (пароль 8+ символов) */
+    fun completeRegistration(email: String, password: String, onDone: () -> Unit) {
+        viewModelScope.launch {
+            _isAuthBusy.value = true
+            _errorMsg.value = null
+            val result = authRepo.completeRegistration(email, password)
             result.onSuccess { user ->
                 _authUser.value = user
                 store.createOrLoginProfile(user.username)
                 reloadProfileData()
-                // Загружаем локальное избранное/плейлисты на сервер
                 app.syncManager.syncAll(authRepo.getToken() ?: return@launch)
-                val msg = if (user.phone.isNotBlank()) "Аккаунт создан: ${user.email} • номер добавлен" else "Аккаунт создан: ${user.email}"
-                _infoBanner.value = msg
+                _infoBanner.value = "Аккаунт создан: ${user.email}"
                 onDone()
             }.onFailure { e ->
                 _errorMsg.value = e.message ?: "Не удалось создать аккаунт"
@@ -301,20 +336,21 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    /** Вход в существующий аккаунт (email + пароль). */
-    fun loginAccount(email: String, password: String, onDone: () -> Unit) {
+    // ─── Вход (email/телефон + пароль ИЛИ код) ───
+
+    /** Вход по паролю (email или телефон) */
+    fun loginAccount(login: String, password: String, onDone: () -> Unit) {
         viewModelScope.launch {
             _isAuthBusy.value = true
             _errorMsg.value = null
-            val result = authRepo.login(email, password)
+            val result = authRepo.login(login, password)
             result.onSuccess { user ->
                 _authUser.value = user
                 store.createOrLoginProfile(user.username)
                 reloadProfileData()
-                // Синхронизация данных с сервера
                 app.syncManager.syncAll(authRepo.getToken() ?: return@launch)
                 reloadProfileData()
-                _infoBanner.value = "С возвращением, ${user.username}! Данные синхронизированы"
+                _infoBanner.value = "С возвращением, ${user.username}!"
                 onDone()
             }.onFailure { e ->
                 _errorMsg.value = e.message ?: "Не удалось войти"
@@ -323,7 +359,84 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    /** Выход из аккаунта: токен удаляется, возвращаемся к локальным профилям. */
+    /** Отправить код для входа */
+    fun sendLoginCode(login: String, onDone: (Boolean) -> Unit) {
+        viewModelScope.launch {
+            _isAuthBusy.value = true
+            _errorMsg.value = null
+            val result = authRepo.sendLoginCode(login)
+            result.onSuccess {
+                _isAuthBusy.value = false
+                onDone(true)
+            }.onFailure { e ->
+                _errorMsg.value = e.message ?: "Не удалось отправить код"
+                _isAuthBusy.value = false
+                onDone(false)
+            }
+        }
+    }
+
+    /** Вход по коду */
+    fun loginWithCode(login: String, code: String, onDone: () -> Unit) {
+        viewModelScope.launch {
+            _isAuthBusy.value = true
+            _errorMsg.value = null
+            val result = authRepo.loginWithCode(login, code)
+            result.onSuccess { user ->
+                _authUser.value = user
+                store.createOrLoginProfile(user.username)
+                reloadProfileData()
+                app.syncManager.syncAll(authRepo.getToken() ?: return@launch)
+                _infoBanner.value = "С возвращением, ${user.username}!"
+                onDone()
+            }.onFailure { e ->
+                _errorMsg.value = e.message ?: "Не удалось войти по коду"
+            }
+            _isAuthBusy.value = false
+        }
+    }
+
+    // ─── Профиль ───
+
+    /** Добавить/обновить телефон в профиле */
+    fun updatePhone(phone: String, onDone: (Boolean) -> Unit) {
+        viewModelScope.launch {
+            _isAuthBusy.value = true
+            _errorMsg.value = null
+            val result = authRepo.updatePhone(phone)
+            result.onSuccess { user ->
+                _authUser.value = user
+                _infoBanner.value = if (phone.isNotBlank()) "Номер телефона добавлен" else "Номер телефона удалён"
+                _isAuthBusy.value = false
+                onDone(true)
+            }.onFailure { e ->
+                _errorMsg.value = e.message ?: "Ошибка обновления"
+                _isAuthBusy.value = false
+                onDone(false)
+            }
+        }
+    }
+
+    /** Изменить имя пользователя */
+    fun updateUsername(username: String, onDone: (Boolean) -> Unit) {
+        viewModelScope.launch {
+            _isAuthBusy.value = true
+            _errorMsg.value = null
+            val result = authRepo.updateUsername(username)
+            result.onSuccess { user ->
+                _authUser.value = user
+                _infoBanner.value = "Имя пользователя изменено"
+                _isAuthBusy.value = false
+                onDone(true)
+            }.onFailure { e ->
+                _errorMsg.value = e.message ?: "Ошибка обновления имени"
+                _isAuthBusy.value = false
+                onDone(false)
+            }
+        }
+    }
+
+    /** Выход из аккаунта */
     fun logoutAccount() {
         authRepo.logout()
         _authUser.value = null
