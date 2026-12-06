@@ -646,8 +646,256 @@ private fun AnimatedFavoriteButton(
     }
 }
 
+/**
+ * Полноэкранный экран приветствия/регистрации в стиле Spotify.
+ * Пока пользователь не вошёл — музыка недоступна.
+ */
+@Composable
+private fun WelcomeAuthScreen(vm: PlayerViewModel, isAuthBusy: Boolean) {
+    var emailInput by remember { mutableStateOf("") }
+    var passwordInput by remember { mutableStateOf("") }
+    var phoneInput by remember { mutableStateOf("") }
+    var isRegisterMode by remember { mutableStateOf(true) }
+    var showPhoneField by remember { mutableStateOf(false) }
+    val errorMsg by vm.errorMsg.collectAsState()
+    val authUser by vm.authUser.collectAsState()
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(VioletBlackPalette.BgMain)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = { if (showPhoneField) showPhoneField = false }
+            )
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 28.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Spacer(Modifier.height(72.dp))
+
+            // Branding: VioletMusic логотип
+            Box(
+                modifier = Modifier
+                    .size(80.dp)
+                    .shadow(24.dp, RoundedCornerShape(24.dp))
+                    .clip(RoundedCornerShape(24.dp))
+                    .background(
+                        Brush.linearGradient(
+                            colors = listOf(
+                                VioletBlackPalette.AccentPurple,
+                                VioletBlackPalette.AccentPurple.copy(alpha = 0.6f)
+                            )
+                        )
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.MusicNote,
+                    contentDescription = null,
+                    tint = Color.White,
+                    modifier = Modifier.size(40.dp)
+                )
+            }
+
+            Spacer(Modifier.height(20.dp))
+
+            Text(
+                text = "VioletMusic",
+                color = VioletBlackPalette.TextPrimary,
+                fontSize = 28.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = (-0.5).sp
+            )
+            Text(
+                text = "Тысячи треков в твоём кармане",
+                color = VioletBlackPalette.TextSubdued,
+                fontSize = 14.sp
+            )
+
+            Spacer(Modifier.height(36.dp))
+
+            // Поля ввода
+            OutlinedTextField(
+                value = emailInput,
+                onValueChange = { emailInput = it },
+                label = { Text("Email") },
+                placeholder = { Text("example@mail.com") },
+                singleLine = true,
+                enabled = !isAuthBusy,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = if (isRegisterMode) ImeAction.Next else ImeAction.Done),
+                colors = violetFieldColors(),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            Spacer(Modifier.height(12.dp))
+
+            OutlinedTextField(
+                value = passwordInput,
+                onValueChange = { passwordInput = it },
+                label = { Text("Пароль") },
+                placeholder = { Text("Минимум 8 символов") },
+                singleLine = true,
+                enabled = !isAuthBusy,
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+                colors = violetFieldColors(),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            // Номер телефона — опционально, показывается по кнопке "Добавить номер"
+            if (isRegisterMode) {
+                Spacer(Modifier.height(8.dp))
+                if (showPhoneField) {
+                    OutlinedTextField(
+                        value = phoneInput,
+                        onValueChange = { phoneInput = it },
+                        label = { Text("Номер телефона (необязательно)") },
+                        placeholder = { Text("+7 (999) 123-45-67") },
+                        singleLine = true,
+                        enabled = !isAuthBusy,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone, imeAction = ImeAction.Done),
+                        colors = violetFieldColors(),
+                        supportingText = { Text("Для восстановления доступа к аккаунту", color = VioletBlackPalette.TextSubdued, fontSize = 10.sp) },
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                } else {
+                    TextButton(
+                        onClick = { showPhoneField = true }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Add,
+                            contentDescription = null,
+                            tint = VioletBlackPalette.AccentSoft,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            "Добавить номер телефона (необязательно)",
+                            color = VioletBlackPalette.AccentSoft,
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(20.dp))
+
+            // Кнопка действия
+            Button(
+                onClick = {
+                    if (isRegisterMode) {
+                        vm.registerAccount(
+                            emailInput,
+                            passwordInput,
+                            emailInput.substringBefore("@").ifBlank { "Слушатель" },
+                            phoneInput
+                        ) { /* authUser обновится автоматически — вернётся к music UI */ }
+                    } else {
+                        vm.loginAccount(emailInput, passwordInput) {
+                            /* authUser обновится автоматически */ }
+                    }
+                },
+                enabled = !isAuthBusy && emailInput.isNotBlank() && passwordInput.length >= 8,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = VioletBlackPalette.AccentPurple,
+                    disabledContainerColor = VioletBlackPalette.BgCard
+                ),
+                shape = RoundedCornerShape(50),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(52.dp)
+            ) {
+                if (isAuthBusy) {
+                    CircularProgressIndicator(
+                        color = Color.White,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                }
+                Text(
+                    if (isRegisterMode) "Зарегистрироваться" else "Войти",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+
+            // Ошибка
+            if (errorMsg != null) {
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    errorMsg ?: "",
+                    color = VioletBlackPalette.ErrorColor,
+                    fontSize = 12.sp,
+                    textAlign = TextAlign.Center
+                )
+            }
+
+            Spacer(Modifier.height(24.dp))
+
+            // Переключение режима
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center
+            ) {
+                Text(
+                    if (isRegisterMode) "Уже есть аккаунт?" else "Нет аккаунта?",
+                    color = VioletBlackPalette.TextSubdued,
+                    fontSize = 13.sp
+                )
+                Spacer(Modifier.width(4.dp))
+                TextButton(
+                    onClick = {
+                        isRegisterMode = !isRegisterMode
+                        showPhoneField = false
+                    },
+                    enabled = !isAuthBusy
+                ) {
+                    Text(
+                        if (isRegisterMode) "Войти" else "Создать аккаунт",
+                        color = VioletBlackPalette.AccentSoft,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(48.dp))
+
+            // Footer
+            Text(
+                "Регистрируясь, ты принимаешь условия использования",
+                color = VioletBlackPalette.TextSubdued.copy(alpha = 0.5f),
+                fontSize = 10.sp,
+                textAlign = TextAlign.Center
+            )
+            Spacer(Modifier.height(16.dp))
+        }
+    }
+}
+
 @Composable
 private fun VioletMusicRoot(vm: PlayerViewModel) {
+    val authUser by vm.authUser.collectAsState()
+    val isAuthBusy by vm.isAuthBusy.collectAsState()
+
+    if (authUser == null) {
+        // Блокировка: без регистрации — только экран входа (как в Spotify)
+        WelcomeAuthScreen(vm = vm, isAuthBusy = isAuthBusy)
+        return
+    }
+
     val context = LocalContext.current
     val mainPagerState = rememberPagerState(initialPage = 0, pageCount = { AppTab.entries.size })
     val mainScope = rememberCoroutineScope()
@@ -1242,6 +1490,7 @@ private fun GlassAmbientBackdrop(
 
     // Smooth continuous drifting phase (matches Spicy Lyrics live cover mesh flow).
     // Stage 3: дрейф орбов идёт только во время активного взаимодействия; в покое — статика.
+    // Perf: ограничиваем до ~20fps (50мс между кадрами), т.к. 120fps для медленных орбов избыточен.
     var flowPhase by remember { mutableFloatStateOf(0.8f) }
     val motionOn = AppMotion.active.value
     LaunchedEffect(isPlaying, karaoke, glass.enabled, motionOn) {
@@ -1250,8 +1499,9 @@ private fun GlassAmbientBackdrop(
         var lastNs = 0L
         while (true) {
             withFrameNanos { frameNs ->
-                if (lastNs != 0L) {
-                    val dtSec = ((frameNs - lastNs).coerceAtMost(50_000_000L)) / 1_000_000_000f
+                val dt = frameNs - lastNs
+                if (lastNs != 0L && dt >= 50_000_000L /* 50ms min interval ≈ 20fps */) {
+                    val dtSec = (dt.coerceAtMost(100_000_000L)) / 1_000_000_000f
                     val speed = when {
                         karaoke && isPlaying -> 0.42f
                         karaoke -> 0.14f
@@ -1259,8 +1509,10 @@ private fun GlassAmbientBackdrop(
                         else -> 0.06f
                     }
                     flowPhase = (flowPhase + dtSec * speed) % 6.2831855f
+                    lastNs = frameNs
+                } else if (lastNs == 0L) {
+                    lastNs = frameNs
                 }
-                lastNs = frameNs
             }
         }
     }
@@ -3131,297 +3383,73 @@ private fun ProfileLoginDialog(
     vm: PlayerViewModel,
     onDismiss: () -> Unit
 ) {
-    val activeProfile by vm.activeProfile.collectAsState()
-    val profiles by vm.profiles.collectAsState()
-    val isLoggingIn by vm.isLoggingIn.collectAsState()
     val authUser by vm.authUser.collectAsState()
     val isAuthBusy by vm.isAuthBusy.collectAsState()
 
-    var nameInput by remember { mutableStateOf("") }
-    var scInput by remember { mutableStateOf("") }
-    var emailInput by remember { mutableStateOf("") }
-    var passwordInput by remember { mutableStateOf("") }
-    var phoneInput by remember { mutableStateOf("") }
-    var authRegisterMode by remember { mutableStateOf(false) }
-
     AlertDialog(
-        onDismissRequest = { if (!isLoggingIn) onDismiss() },
+        onDismissRequest = onDismiss,
         containerColor = VioletBlackPalette.BgElevated,
         shape = RoundedCornerShape(24.dp),
         title = {
-            Text("Аккаунт VioletMusic", color = VioletBlackPalette.TextPrimary, fontWeight = FontWeight.Bold)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = Icons.Rounded.AccountCircle,
+                    contentDescription = null,
+                    tint = VioletBlackPalette.AccentSoft,
+                    modifier = Modifier.size(22.dp)
+                )
+                Spacer(Modifier.width(8.dp))
+                Text("Аккаунт", color = VioletBlackPalette.TextPrimary, fontWeight = FontWeight.Bold)
+            }
         },
         text = {
-            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
-                Text(
-                    "Текущий профиль: ${activeProfile.displayName}",
-                    color = VioletBlackPalette.AccentSoft,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-                if (!activeProfile.soundCloudUrl.isNullOrBlank()) {
-                    Text("SoundCloud: ${activeProfile.soundCloudUrl}", color = VioletBlackPalette.TextSubdued, fontSize = 11.sp)
-                }
-                Spacer(Modifier.height(12.dp))
-
-                // --- Реальный аккаунт (email + пароль, хранится на сервере) ---
+            Column {
                 if (authUser != null) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                "Аккаунт: ${authUser?.email}",
-                                color = VioletBlackPalette.AccentSoft,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            val authPhone = authUser?.phone?.takeIf { it.isNotBlank() }
-                            if (authPhone != null) {
-                                Text(
-                                    "Телефон: $authPhone",
-                                    color = VioletBlackPalette.TextSubdued,
-                                    fontSize = 10.sp
-                                )
-                            }
-                            Text(
-                                "Выполнен вход • сессия восстанавливается автоматически",
-                                color = VioletBlackPalette.TextSubdued,
-                                fontSize = 10.sp
-                            )
-                        }
-                        TextButton(onClick = { vm.logoutAccount() }, enabled = !isAuthBusy) {
-                            Text("Выйти из аккаунта", color = VioletBlackPalette.ErrorColor, fontSize = 12.sp)
-                        }
-                    }
-                } else {
+                    // Информация об аккаунте
                     Text(
-                        "Аккаунт (email + пароль):",
-                        color = VioletBlackPalette.TextSubdued,
-                        fontSize = 12.sp
+                        authUser?.email ?: "",
+                        color = VioletBlackPalette.AccentSoft,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold
                     )
-                    Spacer(Modifier.height(6.dp))
-                    OutlinedTextField(
-                        value = emailInput,
-                        onValueChange = { emailInput = it },
-                        label = { Text("Email") },
-                        singleLine = true,
-                        enabled = !isAuthBusy && !isLoggingIn,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Next),
-                        colors = violetFieldColors(),
-                        leadingIcon = {
-                            Icon(
-                                imageVector = Icons.Rounded.Mail,
-                                contentDescription = null,
-                                tint = VioletBlackPalette.AccentSoft,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        },
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    OutlinedTextField(
-                        value = passwordInput,
-                        onValueChange = { passwordInput = it },
-                        label = { Text("Пароль (минимум 8 символов)") },
-                        singleLine = true,
-                        enabled = !isAuthBusy && !isLoggingIn,
-                        visualTransformation = PasswordVisualTransformation(),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Next),
-                        colors = violetFieldColors(),
-                        leadingIcon = {
-                            Icon(
-                                imageVector = Icons.Rounded.Lock,
-                                contentDescription = null,
-                                tint = VioletBlackPalette.AccentSoft,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        },
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    // Номер телефона (опционально, только при регистрации)
-                    if (authRegisterMode) {
-                        Spacer(Modifier.height(8.dp))
-                        OutlinedTextField(
-                            value = phoneInput,
-                            onValueChange = { phoneInput = it },
-                            label = { Text("Номер телефона (необязательно, для безопасности)") },
-                            singleLine = true,
-                            enabled = !isAuthBusy && !isLoggingIn,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone, imeAction = ImeAction.Done),
-                            colors = violetFieldColors(),
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = Icons.Rounded.Phone,
-                                    contentDescription = null,
-                                    tint = VioletBlackPalette.AccentSoft,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            },
-                            supportingText = {
-                                Text("Только для восстановления доступа", color = VioletBlackPalette.TextSubdued, fontSize = 9.sp)
-                            },
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier.fillMaxWidth()
+                    val authPhone = authUser?.phone?.takeIf { it.isNotBlank() }
+                    if (authPhone != null) {
+                        Text(
+                            "Телефон: $authPhone",
+                            color = VioletBlackPalette.TextSubdued,
+                            fontSize = 12.sp
                         )
                     }
                     Spacer(Modifier.height(4.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        TextButton(
-                            onClick = { authRegisterMode = !authRegisterMode },
-                            enabled = !isAuthBusy && !isLoggingIn
-                        ) {
-                            Text(
-                                if (authRegisterMode) "Уже есть аккаунт? Войти" else "Нет аккаунта? Создать",
-                                color = VioletBlackPalette.AccentSoft,
-                                fontSize = 11.sp
-                            )
-                        }
-                        Button(
-                            onClick = {
-                                if (authRegisterMode) {
-                                    vm.registerAccount(
-                                        emailInput,
-                                        passwordInput,
-                                        emailInput.substringBefore("@").ifBlank { "Слушатель" },
-                                        phoneInput
-                                    ) { onDismiss() }
-                                } else {
-                                    vm.loginAccount(emailInput, passwordInput) { onDismiss() }
-                                }
-                            },
-                            enabled = !isAuthBusy && !isLoggingIn &&
-                                emailInput.isNotBlank() && passwordInput.length >= 8,
-                            colors = ButtonDefaults.buttonColors(containerColor = VioletBlackPalette.AccentPurple),
-                            shape = RoundedCornerShape(50),
-                            modifier = Modifier.padding(vertical = 4.dp)
-                        ) {
-                            if (isAuthBusy) {
-                                CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(14.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text(if (authRegisterMode) "Создание..." else "Вход...")
-                            } else {
-                                Text(if (authRegisterMode) "Зарегистрироваться" else "Войти в аккаунт")
-                            }
-                        }
-                    }
+                    Text(
+                        "Дата регистрации: ${authUser?.createdAt?.take(10) ?: "—"}",
+                        color = VioletBlackPalette.TextSubdued,
+                        fontSize = 11.sp
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "Сессия восстанавливается автоматически",
+                        color = VioletBlackPalette.TextSubdued,
+                        fontSize = 11.sp
+                    )
                 }
-                Spacer(Modifier.height(12.dp))
-
-                if (profiles.size > 1) {
-                    Text("Переключить профиль:", color = VioletBlackPalette.TextSubdued, fontSize = 12.sp)
-                    Spacer(Modifier.height(6.dp))
-                    Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        profiles.forEach { p ->
-                            val isCur = p.id == activeProfile.id
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(50))
-                                    .background(if (isCur) VioletBlackPalette.AccentPurple else VioletBlackPalette.BgCard)
-                                    .clickable {
-                                        vm.switchProfile(p.id)
-                                        onDismiss()
-                                    }
-                                    .padding(horizontal = 12.dp, vertical = 6.dp)
-                            ) {
-                                Text(p.displayName, color = VioletBlackPalette.TextPrimary, fontSize = 12.sp)
-                            }
-                        }
-                    }
-                    Spacer(Modifier.height(12.dp))
-                }
-
-                Text("Создать профиль или войти через SoundCloud:", color = VioletBlackPalette.TextSubdued, fontSize = 12.sp)
-                Spacer(Modifier.height(6.dp))
-                OutlinedTextField(
-                    value = nameInput,
-                    onValueChange = { nameInput = it },
-                    label = { Text("Твоё имя / ник") },
-                    singleLine = true,
-                    enabled = !isLoggingIn,
-                    colors = violetFieldColors(),
-                    leadingIcon = {
-                        Icon(
-                            imageVector = Icons.Rounded.Person,
-                            contentDescription = null,
-                            tint = VioletBlackPalette.AccentSoft,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    },
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Spacer(Modifier.height(8.dp))
-                OutlinedTextField(
-                    value = scInput,
-                    onValueChange = { scInput = it },
-                    label = { Text("SoundCloud ник или ссылка (необязательно)") },
-                    placeholder = { Text("soundcloud.com/username") },
-                    singleLine = true,
-                    enabled = !isLoggingIn,
-                    colors = violetFieldColors(),
-                    leadingIcon = {
-                        Icon(
-                            imageVector = Icons.Rounded.Cloud,
-                            contentDescription = null,
-                            tint = Color(0xFFFF5500),
-                            modifier = Modifier.size(18.dp)
-                        )
-                    },
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    "Если указать SoundCloud — подтянутся твои публичные лайки и сразу настроятся персональные рекомендации.",
-                    color = VioletBlackPalette.TextSubdued,
-                    fontSize = 11.sp
-                )
             }
         },
         confirmButton = {
             Button(
-                onClick = { vm.loginProfile(nameInput, scInput) { onDismiss() } },
-                enabled = !isLoggingIn && (nameInput.isNotBlank() || scInput.isNotBlank()),
+                onClick = onDismiss,
                 colors = ButtonDefaults.buttonColors(containerColor = VioletBlackPalette.AccentPurple),
                 shape = RoundedCornerShape(50)
             ) {
-                if (isLoggingIn) {
-                    CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("Вход...")
-                } else {
-                    Text("Войти")
-                }
+                Text("Закрыть")
             }
         },
         dismissButton = {
-            Row {
-                if (activeProfile.id != "default_user") {
-                    TextButton(
-                        onClick = {
-                            vm.logoutProfile()
-                            onDismiss()
-                        },
-                        enabled = !isLoggingIn
-                    ) {
-                        Text("Выйти", color = VioletBlackPalette.ErrorColor)
-                    }
-                }
-                TextButton(onClick = onDismiss, enabled = !isLoggingIn) {
-                    Text("Закрыть", color = VioletBlackPalette.TextSubdued)
-                }
+            TextButton(
+                onClick = { vm.logoutAccount() },
+                enabled = !isAuthBusy
+            ) {
+                Text("Выйти из аккаунта", color = VioletBlackPalette.ErrorColor)
             }
         }
     )
@@ -5379,9 +5407,16 @@ private fun KaraokeLyricsView(
         var lastTickPosition = latestPositionMs
         var anchorPosition = latestPositionMs
         var anchorNanos = System.nanoTime()
+        var lastFrameNanos = 0L
         smoothPosMs = anchorPosition
         while (true) {
             withFrameNanos { frameNanos ->
+                val dt = frameNanos - lastFrameNanos
+                // Perf: ограничиваем до ~30fps — для интерполяции текста
+                // суб-33мс точность незаметна, а 120fps грузит GPU/CPU без толку.
+                if (lastFrameNanos != 0L && dt < 33_000_000L /* 33ms ≈ 30fps */) return@withFrameNanos
+                lastFrameNanos = frameNanos
+
                 val reported = latestPositionMs
                 if (reported != lastTickPosition) {
                     lastTickPosition = reported

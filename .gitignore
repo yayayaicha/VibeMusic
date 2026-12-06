@@ -8,3 +8,5 @@ local.properties
 *.idsig
 *.jks
 *.keystore
+hs_err_pid*.log
+replay_pid*.log
