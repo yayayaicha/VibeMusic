@@ -96,7 +96,8 @@ async function sendEmailCode(email, code) {
       console.log(`[email] код для ${email}: ${code}`);
     }
   } else {
-    console.log(`[email] код для ${email}: ${code} (nodemailer не установлен)`);
+    const reason = nodemailer ? 'SMTP не настроен (нет SMTP_HOST)' : 'nodemailer не установлен';
+    console.log(`[email] ${reason}. Код для ${email}: ${code}`);
   }
 }
 
@@ -117,6 +118,8 @@ db.exec(`
 `);
 // Проверяем, есть ли колонка email_verified (миграция)
 try { db.exec('ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0'); } catch {}
+// Проверяем, есть ли колонка phone (миграция со старой схемы)
+try { db.exec("ALTER TABLE users ADD COLUMN phone TEXT NOT NULL DEFAULT ''"); } catch {}
 
 // Таблица кодов подтверждения
 db.exec(`
@@ -303,10 +306,13 @@ app.post('/api/auth/login', rateLimit, (req, res) => {
     const phoneClean = trimmed.replace(/[^+\d]/g, '');
     row = stmtFindUserByPhone.get(phoneClean, '');
   }
-  if (!row || !bcrypt.compareSync(password, row.password_hash)) {
+  if (!row) {
     return sendError(res, 401, 'Неверный email/телефон или пароль.');
   }
   if (!row.password_hash) return sendError(res, 401, 'Для этого аккаунта нужен вход по коду.');
+  if (!bcrypt.compareSync(password, row.password_hash)) {
+    return sendError(res, 401, 'Неверный email/телефон или пароль.');
+  }
   res.json({ token: signToken(row), user: publicUser(row) });
 });
 
